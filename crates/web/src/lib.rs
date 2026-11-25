@@ -1,0 +1,205 @@
+//! Server-rendered pages. No JS framework, no build step; themeable through CSS variables.
+
+pub struct LoginView<'a> {
+    pub realm_name: &'a str,
+    /// Realm path segment; enables the passkey button when set.
+    pub realm_slug: Option<&'a str>,
+    pub error: Option<&'a str>,
+    pub username: &'a str,
+    pub hidden: &'a [(&'static str, String)],
+}
+
+pub fn esc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' => o.push_str("&quot;"),
+            '\'' => o.push_str("&#39;"),
+            _ => o.push(c),
+        }
+    }
+    o
+}
+
+const CSS: &str = r#":root{--accent:#2f5bea;--accent-fg:#fff;--bg:#f4f6fb;--card:#fff;--fg:#14171f;--muted:#5b6475;--border:#d7dbe4;--err:#b3261e;--radius:12px}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#181b22;--fg:#eceff5;--muted:#9aa3b5;--border:#2b303b;--err:#ff8a80}}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{width:min(26rem,calc(100vw - 2rem));background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:2rem}
+h1{font-size:1.35rem;margin:0 0 .25rem}p.sub{margin:0 0 1.5rem;color:var(--muted)}
+label{display:block;font-weight:600;margin:1rem 0 .25rem}
+input{width:100%;padding:.7rem .8rem;border:1px solid var(--border);border-radius:8px;background:transparent;color:inherit;font:inherit}
+input:focus-visible,button:focus-visible{outline:3px solid color-mix(in srgb,var(--accent) 45%,transparent);outline-offset:1px}
+button{width:100%;margin-top:1.5rem;padding:.8rem;border:0;border-radius:8px;background:var(--accent);color:var(--accent-fg);font:inherit;font-weight:600;cursor:pointer}
+.secondary{background:transparent;color:var(--accent);border:1px solid var(--border);margin-top:.75rem}
+h2{font-size:1.05rem;margin:1.5rem 0 .5rem}ul.keys{list-style:none;padding:0;margin:0}
+ul.keys li{display:flex;justify-content:space-between;align-items:center;gap:1rem;padding:.6rem 0;border-top:1px solid var(--border)}
+ul.keys button{width:auto;margin:0;padding:.4rem .8rem}small{color:var(--muted)}a{color:var(--accent)}
+[hidden]{display:none!important}
+main.wide{width:min(68rem,calc(100vw - 2rem))}body.top{place-items:start center;padding:1.5rem 0}
+table{width:100%;border-collapse:collapse;font-size:.92rem}th,td{text-align:left;padding:.5rem .5rem;border-top:1px solid var(--border);vertical-align:top}
+th{color:var(--muted);font-weight:600;border-top:0}
+.pill{display:inline-block;padding:.05rem .5rem;border-radius:99px;font-size:.78rem;border:1px solid var(--border)}
+.pill.off{color:var(--err)}.pill.on{color:#1a7f37}
+header.bar{display:flex;gap:1rem;align-items:center;flex-wrap:wrap;margin:-.5rem 0 1rem;padding-bottom:.75rem;border-bottom:1px solid var(--border)}
+header.bar strong{margin-right:auto}form.inline{display:inline;margin:0}
+button.link{all:unset;color:var(--accent);cursor:pointer;text-decoration:underline}
+button.sm{width:auto;margin:0;padding:.3rem .7rem;font-size:.85rem}
+textarea{width:100%;min-height:22rem;padding:.7rem;border:1px solid var(--border);border-radius:8px;background:transparent;color:inherit;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
+.plan li{list-style:none;font-family:ui-monospace,monospace;font-size:.88rem}.plan{padding:0}
+.ok{background:color-mix(in srgb,#1a7f37 14%,transparent);border-radius:8px;padding:.6rem .8rem;margin:.5rem 0}
+.warn{background:color-mix(in srgb,#b08800 14%,transparent);border-radius:8px;padding:.6rem .8rem;margin:.5rem 0}
+code.secret{display:block;padding:.7rem;border:1px dashed var(--border);border-radius:8px;word-break:break-all;margin:.5rem 0}
+.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:end}.row>*{flex:1;min-width:9rem}.row button{flex:0 0 auto}
+.err{background:color-mix(in srgb,var(--err) 12%,transparent);color:var(--err);border-radius:8px;padding:.6rem .8rem;margin-bottom:.5rem}"#;
+
+pub fn page(title: &str, body: &str) -> String {
+    shell(title, body)
+}
+
+/// Wide layout for the admin console.
+pub fn page_wide(title: &str, body: &str) -> String {
+    shell(title, body).replace("<body><main>", "<body class=\"top\"><main class=\"wide\">")
+}
+
+fn shell(title: &str, body: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<meta name=\"referrer\" content=\"no-referrer\"><title>{}</title><style>{}</style></head><body><main>{}</main></body></html>",
+        esc(title),
+        CSS,
+        body
+    )
+}
+
+pub fn login_page(v: &LoginView) -> String {
+    let mut b = format!("<h1>Sign in</h1><p class=\"sub\">{}</p>", esc(v.realm_name));
+    if let Some(err) = v.error {
+        b.push_str(&format!("<div class=\"err\" role=\"alert\">{}</div>", esc(err)));
+    }
+    b.push_str("<div class=\"err\" id=\"pk-err\" role=\"alert\" hidden></div><form method=\"post\" action=\"\">");
+    for (k, val) in v.hidden {
+        b.push_str(&format!("<input type=\"hidden\" name=\"{}\" value=\"{}\">", k, esc(val)));
+    }
+    b.push_str(&format!(
+        "<label for=\"u\">Username</label><input id=\"u\" name=\"username\" value=\"{}\" autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\" required {}>\
+<label for=\"p\">Password</label><input id=\"p\" name=\"password\" type=\"password\" autocomplete=\"current-password\" required {}>\
+<button type=\"submit\">Sign in</button>{}</form>",
+        esc(v.username),
+        if v.username.is_empty() { "autofocus" } else { "" },
+        if v.username.is_empty() { "" } else { "autofocus" },
+        passkey_button(v.realm_slug),
+    ));
+    if let Some(slug) = v.realm_slug {
+        b.push_str(&format!("<script src=\"/realms/{}/static/passkey.js\" defer></script>", esc(slug)));
+    }
+    shell("Sign in", &b)
+}
+
+fn passkey_button(slug: Option<&str>) -> String {
+    match slug {
+        Some(s) => {
+            let base = format!("/realms/{}/protocol/openid-connect/passkey", esc(s));
+            format!(
+                "<button type=\"button\" id=\"pk-login\" class=\"secondary\" hidden data-start=\"{base}/start\" data-finish=\"{base}/finish\">Sign in with a passkey</button>"
+            )
+        }
+        None => String::new(),
+    }
+}
+
+pub struct PasskeyRow {
+    pub id: String,
+    pub name: String,
+    pub created: String,
+}
+
+/// `YYYY-MM-DD` from unix seconds (UTC).
+pub fn ymd(secs: i64) -> String {
+    let z = secs.div_euclid(86400) + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// `YYYY-MM-DD HH:MM:SS` (UTC) from unix seconds.
+pub fn ymdhms(secs: i64) -> String {
+    let t = secs.rem_euclid(86400);
+    format!("{} {:02}:{:02}:{:02}", ymd(secs), t / 3600, (t % 3600) / 60, t % 60)
+}
+
+pub fn account_login_page(realm_name: &str, slug: &str, error: Option<&str>, username: &str) -> String {
+    let mut b = format!("<h1>Your account</h1><p class=\"sub\">{}</p>", esc(realm_name));
+    if let Some(e) = error {
+        b.push_str(&format!("<div class=\"err\" role=\"alert\">{}</div>", esc(e)));
+    }
+    let _ = slug;
+    b.push_str(&format!(
+        "<form method=\"post\" action=\"\"><label for=\"u\">Username</label><input id=\"u\" name=\"username\" value=\"{}\" autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\" required autofocus>\
+<label for=\"p\">Password</label><input id=\"p\" name=\"password\" type=\"password\" autocomplete=\"current-password\" required><button type=\"submit\">Sign in</button></form>",
+        esc(username)
+    ));
+    shell("Your account", &b)
+}
+
+pub fn account_page(realm_name: &str, slug: &str, username: &str, keys: &[PasskeyRow]) -> String {
+    let slug = esc(slug);
+    let mut b = format!(
+        "<h1>Your account</h1><p class=\"sub\">{} · signed in as <strong>{}</strong></p><h2>Passkeys</h2>",
+        esc(realm_name),
+        esc(username)
+    );
+    if keys.is_empty() {
+        b.push_str("<p class=\"sub\">No passkeys yet. Add one to sign in with your fingerprint, face or security key.</p>");
+    } else {
+        b.push_str("<ul class=\"keys\">");
+        for k in keys {
+            b.push_str(&format!(
+                "<li><span>{} <small>added {}</small></span><button type=\"button\" class=\"secondary\" data-delete=\"{}\" data-url=\"/realms/{slug}/account/passkeys/delete\">Remove</button></li>",
+                esc(&k.name),
+                esc(&k.created),
+                esc(&k.id)
+            ));
+        }
+        b.push_str("</ul>");
+    }
+    b.push_str(&format!(
+        "<div id=\"pk-add\" hidden><label for=\"pk-name\">Name this passkey</label><input id=\"pk-name\" maxlength=\"64\" placeholder=\"e.g. Work laptop\">\
+<button type=\"button\" id=\"add-passkey\" data-start=\"/realms/{slug}/account/passkeys/register/start\" data-finish=\"/realms/{slug}/account/passkeys/register/finish\">Add a passkey</button></div>\
+<p class=\"sub\" id=\"pk-unsupported\" hidden>This browser does not support passkeys.</p><div class=\"err\" id=\"pk-err\" role=\"alert\" hidden></div>\
+<p><a href=\"/realms/{slug}/protocol/openid-connect/logout\">Sign out</a></p><script src=\"/realms/{slug}/static/passkey.js\" defer></script>"
+    ));
+    shell("Your account", &b)
+}
+
+pub const PASSKEY_JS: &str = include_str!("passkey.js");
+
+pub fn error_page(title: &str, detail: &str) -> String {
+    shell(title, &format!("<h1>{}</h1><p class=\"sub\">{}</p>", esc(title), esc(detail)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ymd_known_dates() {
+        assert_eq!(ymd(0), "1970-01-01");
+        assert_eq!(ymd(1_795_000_000), "2026-11-18");
+    }
+
+    #[test]
+    fn escapes_user_input() {
+        let hidden = [("state", "\"><script>x</script>".to_string())];
+        let html = login_page(&LoginView { realm_name: "<b>", realm_slug: None, error: Some("<i>"), username: "\"", hidden: &hidden });
+        assert!(!html.contains("<script>x"));
+        assert!(!html.contains("<b>"));
+    }
+}

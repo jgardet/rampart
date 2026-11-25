@@ -1,0 +1,217 @@
+//! Admin surface: a bearer-token REST API and a server-rendered console.
+//! Both speak the same declarative `RealmSpec`, so `PUT /admin/realms/{realm}?dry_run=true`, the console's
+//! "Preview changes" and `rampart apply --dry-run` produce the same plan.
+mod ui;
+
+use axum::{
+    extract::{ConnectInfo, Path, Query, Request, State},
+    http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{delete, get, put},
+    Json, Router,
+};
+use rampart_core::{
+    audit, crypto,
+    limiter::Limiter,
+    spec::{self, Action, RealmSpec, SpecError},
+    Store,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, sync::Mutex};
+
+pub struct AdminState {
+    pub store: Arc<dyn Store>,
+    pub token: String,
+    secure_cookies: bool,
+    trust_proxy: bool,
+    sessions: Mutex<HashMap<String, ui::UiSession>>,
+    limiter: Limiter,
+}
+
+impl AdminState {
+    /// `secure_cookies`: set the `Secure` flag (true when served over https).
+    /// `trust_proxy`: read the client IP from the right-most `X-Forwarded-For` entry.
+    pub fn new(store: Arc<dyn Store>, token: String, secure_cookies: bool, trust_proxy: bool) -> Self {
+        Self { store, token, secure_cookies, trust_proxy, sessions: Mutex::new(HashMap::new()), limiter: Limiter::default() }
+    }
+}
+
+type Shared = Arc<AdminState>;
+
+#[derive(Clone)]
+pub(crate) struct ClientIp(pub String);
+
+async fn stamp_ip(State(st): State<Shared>, mut req: Request, next: Next) -> Response {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_string());
+    let ip = if st.trust_proxy {
+        req.headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit(',').next())
+            .map(|v| v.trim().to_string())
+            .or(peer)
+    } else {
+        peer
+    };
+    req.extensions_mut().insert(ClientIp(ip.unwrap_or_else(|| "unknown".into())));
+    next.run(req).await
+}
+
+pub fn router(st: Shared) -> Router {
+    Router::new()
+        .route("/admin/realms/:realm", put(put_realm).get(get_realm))
+        .route("/admin/realms/:realm/clients", get(list_clients))
+        .route("/admin/realms/:realm/users", get(list_users))
+        .route("/admin/realms/:realm/users/:id", delete(delete_user_api))
+        .route("/admin/realms/:realm/audit", get(list_audit))
+        .merge(ui::routes())
+        .layer(middleware::from_fn_with_state(st.clone(), stamp_ip))
+        .with_state(st)
+}
+
+fn authorized(st: &AdminState, h: &HeaderMap) -> bool {
+    let given = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+    !st.token.is_empty() && given.map_or(false, |g| crypto::ct_eq(g, &st.token))
+}
+
+fn deny() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+        Json(json!({"error": "unauthorized", "hint": "send 'Authorization: Bearer <admin token>'"})),
+    )
+        .into_response()
+}
+
+fn fail(status: StatusCode, msg: impl ToString) -> Response {
+    (status, Json(json!({"error": msg.to_string()}))).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct PutQuery {
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn put_realm(
+    State(st): State<Shared>,
+    Path(realm): Path<String>,
+    Query(q): Query<PutQuery>,
+    h: HeaderMap,
+    body: String,
+) -> Response {
+    if !authorized(&st, &h) {
+        return deny();
+    }
+    let spec = match RealmSpec::from_yaml(&body) {
+        Ok(s) => s,
+        Err(e) => return fail(StatusCode::BAD_REQUEST, e),
+    };
+    if spec.realm != realm {
+        return fail(StatusCode::BAD_REQUEST, format!("body realm '{}' does not match URL realm '{realm}'", spec.realm));
+    }
+    let store = st.store.clone();
+    let dry = q.dry_run;
+    // hashing is CPU heavy: keep it off the async workers
+    match tokio::task::spawn_blocking(move || spec::apply(store.as_ref(), &spec, dry)).await {
+        Ok(Ok(changes)) => {
+            if !dry {
+                let n = |a: Action| changes.iter().filter(|c| c.action == a).count();
+                audit::log(
+                    st.store.as_ref(),
+                    Some(&realm),
+                    "admin-api",
+                    "realm.apply",
+                    &format!("create={} update={}", n(Action::Create), n(Action::Update)),
+                );
+            }
+            Json(json!({"dry_run": dry, "changes": changes})).into_response()
+        }
+        Ok(Err(e @ SpecError::Invalid(_))) => fail(StatusCode::UNPROCESSABLE_ENTITY, e),
+        Ok(Err(e)) => {
+            tracing::error!("{e}");
+            fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
+        Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+    }
+}
+
+fn read<T>(st: &AdminState, h: &HeaderMap, f: impl FnOnce(&dyn Store) -> Result<T, rampart_core::StoreError>) -> Result<T, Response> {
+    if !authorized(st, h) {
+        return Err(deny());
+    }
+    f(st.store.as_ref()).map_err(|e| {
+        tracing::error!("{e}");
+        fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+    })
+}
+
+async fn get_realm(State(st): State<Shared>, Path(realm): Path<String>, h: HeaderMap) -> Response {
+    match read(&st, &h, |s| s.get_realm(&realm)) {
+        Err(r) => r,
+        Ok(None) => fail(StatusCode::NOT_FOUND, "realm not found"),
+        Ok(Some(r)) => Json(json!({
+            "realm": r.name, "display_name": r.display_name,
+            "access_token_ttl_secs": r.access_token_ttl_secs, "refresh_token_ttl_secs": r.refresh_token_ttl_secs
+        }))
+        .into_response(),
+    }
+}
+
+async fn list_clients(State(st): State<Shared>, Path(realm): Path<String>, h: HeaderMap) -> Response {
+    match read(&st, &h, |s| s.list_clients(&realm)) {
+        Err(r) => r,
+        Ok(v) => Json(
+            v.into_iter()
+                .map(|c| json!({"client_id": c.client_id, "public": c.public, "redirect_uris": c.redirect_uris}))
+                .collect::<Vec<Value>>(),
+        )
+        .into_response(),
+    }
+}
+
+async fn list_users(State(st): State<Shared>, Path(realm): Path<String>, h: HeaderMap) -> Response {
+    match read(&st, &h, |s| s.list_users(&realm)) {
+        Err(r) => r,
+        Ok(v) => Json(
+            v.into_iter()
+                .map(|u| json!({"id": u.id, "username": u.username, "email": u.email, "enabled": u.enabled, "has_password": u.password_hash.is_some()}))
+                .collect::<Vec<Value>>(),
+        )
+        .into_response(),
+    }
+}
+
+async fn delete_user_api(State(st): State<Shared>, Path((realm, id)): Path<(String, String)>, h: HeaderMap) -> Response {
+    let found = match read(&st, &h, |s| {
+        let name = s.get_user_by_id(&realm, &id)?.map(|u| u.username);
+        Ok(match name {
+            Some(n) => s.delete_user(&realm, &id)?.then_some(n),
+            None => None,
+        })
+    }) {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
+    match found {
+        Some(name) => {
+            audit::log(st.store.as_ref(), Some(&realm), "admin-api", "user.delete", &name);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        None => fail(StatusCode::NOT_FOUND, "user not found"),
+    }
+}
+
+async fn list_audit(State(st): State<Shared>, Path(realm): Path<String>, h: HeaderMap) -> Response {
+    match read(&st, &h, |s| s.list_audit(Some(&realm), 200)) {
+        Err(r) => r,
+        Ok(v) => Json(
+            v.into_iter()
+                .map(|e| json!({"ts": e.ts, "actor": e.actor, "action": e.action, "detail": e.detail}))
+                .collect::<Vec<Value>>(),
+        )
+        .into_response(),
+    }
+}

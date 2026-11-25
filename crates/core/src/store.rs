@@ -1,0 +1,74 @@
+use crate::model::*;
+use std::fmt;
+
+#[derive(Debug)]
+pub struct StoreError(pub String);
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "store error: {}", self.0)
+    }
+}
+impl std::error::Error for StoreError {}
+/// Outcome of redeeming a refresh token.
+pub enum RefreshTake {
+    Fresh(RefreshToken),
+    /// The token was already used: carries its family so the caller can revoke it.
+    Reused(String),
+    Unknown,
+}
+pub type StoreResult<T> = Result<T, StoreError>;
+
+/// Persistence boundary. Synchronous on purpose: backends are expected to be fast
+/// (SQLite now, Postgres later behind a pool); callers wrap heavy work in `spawn_blocking`.
+pub trait Store: Send + Sync {
+    fn list_realms(&self) -> StoreResult<Vec<Realm>>;
+    /// Ends every SSO session and deletes every refresh token (offline ones included) of a user.
+    fn revoke_user_grants(&self, realm: &str, user_id: &str) -> StoreResult<()>;
+    fn add_audit(&self, e: &AuditEvent) -> StoreResult<()>;
+    /// Newest first.
+    fn list_audit(&self, realm: Option<&str>, limit: usize) -> StoreResult<Vec<AuditEvent>>;
+
+    fn upsert_realm(&self, r: &Realm) -> StoreResult<()>;
+    fn get_realm(&self, name: &str) -> StoreResult<Option<Realm>>;
+
+    fn upsert_client(&self, c: &Client) -> StoreResult<()>;
+    fn get_client(&self, realm: &str, client_id: &str) -> StoreResult<Option<Client>>;
+    fn list_clients(&self, realm: &str) -> StoreResult<Vec<Client>>;
+
+    fn upsert_user(&self, u: &User) -> StoreResult<()>;
+    fn get_user_by_username(&self, realm: &str, username: &str) -> StoreResult<Option<User>>;
+    fn get_user_by_id(&self, realm: &str, id: &str) -> StoreResult<Option<User>>;
+    fn list_users(&self, realm: &str) -> StoreResult<Vec<User>>;
+    /// Deletes the user together with their sessions, refresh tokens, pending auth codes and passkeys.
+    /// Returns whether the user existed.
+    fn delete_user(&self, realm: &str, user_id: &str) -> StoreResult<bool>;
+
+    fn save_auth_code(&self, c: &AuthCode) -> StoreResult<()>;
+    /// Atomically fetch-and-delete: a code can be redeemed exactly once.
+    fn take_auth_code(&self, code_hash: &str) -> StoreResult<Option<AuthCode>>;
+
+    fn save_refresh(&self, t: &RefreshToken) -> StoreResult<()>;
+    /// Atomically marks the token used (rotation). Used tokens are kept until they expire so that
+    /// a replay can be told apart from an unknown token.
+    fn take_refresh(&self, token_hash: &str) -> StoreResult<RefreshTake>;
+    /// Revokes the whole family of the given token (RFC 7009 revocation).
+    fn delete_refresh(&self, token_hash: &str, realm: &str, client_id: &str) -> StoreResult<()>;
+    fn delete_family(&self, family: &str) -> StoreResult<()>;
+    fn delete_refresh_by_session(&self, sid: &str) -> StoreResult<()>;
+
+    fn signing_key(&self, realm: &str) -> StoreResult<Option<String>>;
+    /// Store `candidate_pem` if the realm has no key yet; always return the key that is stored.
+    fn ensure_signing_key(&self, realm: &str, candidate_pem: &str) -> StoreResult<String>;
+
+    fn add_passkey(&self, p: &PasskeyRecord) -> StoreResult<()>;
+    fn list_passkeys(&self, realm: &str, user_id: &str) -> StoreResult<Vec<PasskeyRecord>>;
+    fn update_passkey(&self, realm: &str, id: &str, data: &str, last_used: i64) -> StoreResult<()>;
+    /// Returns whether a credential was removed.
+    fn delete_passkey(&self, realm: &str, user_id: &str, id: &str) -> StoreResult<bool>;
+
+    fn save_session(&self, s: &Session) -> StoreResult<()>;
+    fn get_session(&self, token_hash: &str) -> StoreResult<Option<Session>>;
+    fn delete_session(&self, token_hash: &str) -> StoreResult<()>;
+
+    fn purge_expired(&self, now: i64) -> StoreResult<usize>;
+}

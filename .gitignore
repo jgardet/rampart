@@ -1,0 +1,9 @@
+/target
+
+# runtime database
+*.db
+*.db-shm
+*.db-wal
+
+# local demo spec (contains demo credentials)
+demo.yaml

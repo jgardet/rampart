@@ -1,0 +1,23 @@
+[package]
+name = "rampart-admin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rampart-core.workspace = true
+rampart-web.workspace = true
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rampart-oidc.workspace = true
+rampart-store.workspace = true
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+url.workspace = true
+base64.workspace = true

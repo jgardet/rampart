@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+rampart-core = { path = "crates/core" }
+rampart-store = { path = "crates/store" }
+rampart-web = { path = "crates/web" }
+rampart-oidc = { path = "crates/oidc" }
+rampart-admin = { path = "crates/admin" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+axum = "0.7"
+tracing = "0.1"
+url = "2"
+base64 = "0.22"
+sha2 = "0.10"
+rand = "0.8"
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

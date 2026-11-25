@@ -1,0 +1,18 @@
+[package]
+name = "rampart"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rampart-core.workspace = true
+rampart-store.workspace = true
+rampart-oidc.workspace = true
+rampart-admin.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde_json.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

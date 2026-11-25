@@ -1,0 +1,398 @@
+//! Admin console and API against in-memory storage, with the OIDC router mounted next to it so that
+//! admin actions can be checked by their real effect (a rotated secret must stop/start working).
+use axum::{
+    body::Body,
+    http::{header, HeaderMap, Method, Request, StatusCode},
+    Router,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use http_body_util::BodyExt;
+use rampart_admin::AdminState;
+use rampart_core::model::{RefreshToken, Session};
+use rampart_core::spec::{apply, RealmSpec};
+use rampart_core::store::RefreshTake;
+use rampart_core::Store;
+use rampart_oidc::AppState;
+use std::sync::Arc;
+use tower::ServiceExt;
+
+const SPEC: &str = r#"
+realm: demo
+display_name: Demo Realm
+clients:
+  - client_id: svc
+    secret: old-secret
+    redirect_uris: []
+  - client_id: web
+    public: true
+    redirect_uris: ["http://localhost:3000/cb"]
+users:
+  - username: alice
+    email: alice@example.com
+    password: correct horse
+  - username: bob
+    password: bobs password
+"#;
+const TOKEN: &str = "admin-token-123";
+
+fn setup() -> (Router, Arc<rampart_store::SqliteStore>) {
+    let store = Arc::new(rampart_store::SqliteStore::open(":memory:").unwrap());
+    apply(store.as_ref(), &RealmSpec::from_yaml(SPEC).unwrap(), false).unwrap();
+    let admin = rampart_admin::router(Arc::new(AdminState::new(store.clone(), TOKEN.into(), false, false)));
+    let oidc = rampart_oidc::router(Arc::new(AppState::new(store.clone(), "http://localhost:8080", false)));
+    (oidc.merge(admin), store)
+}
+
+async fn send(app: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, String) {
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let (parts, body) = resp.into_parts();
+    let bytes = body.collect().await.unwrap().to_bytes();
+    (parts.status, parts.headers, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn form(pairs: &[(&str, &str)]) -> String {
+    url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish()
+}
+
+fn get(path: &str, cookie: Option<&str>) -> Request<Body> {
+    let mut b = Request::builder().uri(path);
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, c);
+    }
+    b.body(Body::empty()).unwrap()
+}
+
+fn post(path: &str, pairs: &[(&str, &str)], cookie: Option<&str>) -> Request<Body> {
+    let mut b = Request::builder().method(Method::POST).uri(path).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, c);
+    }
+    b.body(Body::from(form(pairs))).unwrap()
+}
+
+fn between<'a>(s: &'a str, a: &str, b: &str) -> &'a str {
+    let i = s.find(a).unwrap_or_else(|| panic!("`{a}` not found in:\n{s}")) + a.len();
+    &s[i..i + s[i..].find(b).unwrap()]
+}
+
+/// Signs in and returns (cookie, csrf token).
+async fn sign_in(app: &Router) -> (String, String) {
+    let (s, h, _) = send(app, post("/admin/ui/login", &[("token", TOKEN)], None)).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let cookie = h[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+    let (_, _, page) = send(app, get("/admin/ui", Some(&cookie))).await;
+    let csrf = between(&page, "name=\"csrf\" value=\"", "\"").to_string();
+    (cookie, csrf)
+}
+
+#[tokio::test]
+async fn sign_in_gate_and_cookie_flags() {
+    let (app, _) = setup();
+    let (s, h, b) = send(&app, get("/admin/ui", None)).await;
+    assert!(s == StatusCode::OK && b.contains("Admin token") && !b.contains("Rampart admin</strong>"));
+    assert!(h[header::X_FRAME_OPTIONS] == "DENY" && h[header::CONTENT_SECURITY_POLICY].to_str().unwrap().contains("frame-ancestors 'none'"));
+    let (s, h, _) = send(&app, get("/admin/ui/realms/demo", None)).await;
+    assert!(s == StatusCode::SEE_OTHER && h[header::LOCATION] == "/admin/ui", "protected pages redirect to sign-in");
+
+    let (s, h, b) = send(&app, post("/admin/ui/login", &[("token", "wrong")], None)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert!(h.get(header::SET_COOKIE).is_none() && b.contains("not valid"));
+
+    let (s, h, _) = send(&app, post("/admin/ui/login", &[("token", TOKEN)], None)).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let c = h[header::SET_COOKIE].to_str().unwrap();
+    assert!(c.contains("HttpOnly") && c.contains("SameSite=Strict") && c.contains("Path=/admin"));
+
+    // a forged cookie is no session
+    let (s, _, _) = send(&app, get("/admin/ui/realms/demo", Some("rampart_admin=forged"))).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn admin_login_is_throttled() {
+    let (app, _) = setup();
+    for _ in 0..10 {
+        let (s, _, _) = send(&app, post("/admin/ui/login", &[("token", "nope")], None)).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    let (s, h, _) = send(&app, post("/admin/ui/login", &[("token", TOKEN)], None)).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "even the right token is refused while locked");
+    assert!(h.get(header::SET_COOKIE).is_none());
+}
+
+#[tokio::test]
+async fn dashboard_realm_page_and_csrf() {
+    let (app, store) = setup();
+    let (cookie, csrf) = sign_in(&app).await;
+
+    let (_, _, b) = send(&app, get("/admin/ui", Some(&cookie))).await;
+    assert!(b.contains("demo") && b.contains("Demo Realm"));
+    let (s, _, b) = send(&app, get("/admin/ui/realms/demo", Some(&cookie))).await;
+    assert!(s == StatusCode::OK && b.contains("alice") && b.contains("bob") && b.contains("svc") && b.contains("Rotate secret"));
+    assert!(!b.contains("$argon2"), "hashes must never reach the page");
+    let (s, _, _) = send(&app, get("/admin/ui/realms/nope", Some(&cookie))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    let bob = store.get_user_by_username("demo", "bob").unwrap().unwrap();
+    let toggle = format!("/admin/ui/realms/demo/users/{}/toggle", bob.id);
+    let (s, _, _) = send(&app, post(&toggle, &[("csrf", "wrong")], Some(&cookie))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = send(&app, post(&toggle, &[], Some(&cookie))).await;
+    assert!(s.is_client_error(), "missing csrf field is rejected");
+    assert!(store.get_user_by_username("demo", "bob").unwrap().unwrap().enabled, "refused requests change nothing");
+    let (s, h, _) = send(&app, post(&toggle, &[("csrf", &csrf)], None)).await;
+    assert!(s == StatusCode::SEE_OTHER && h[header::LOCATION] == "/admin/ui", "no session: bounced to sign-in");
+    assert!(store.get_user_by_username("demo", "bob").unwrap().unwrap().enabled);
+
+    // sign out kills the session
+    let (s, _, _) = send(&app, post("/admin/ui/logout", &[("csrf", &csrf)], Some(&cookie))).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let (s, _, _) = send(&app, get("/admin/ui/realms/demo", Some(&cookie))).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn user_management_actions() {
+    let (app, store) = setup();
+    let (cookie, csrf) = sign_in(&app).await;
+
+    // create (password hashed, validation enforced)
+    let create = |u: &str, p: &str| post("/admin/ui/realms/demo/users", &[("csrf", &csrf), ("username", u), ("email", "c@example.com"), ("password", p)], Some(&cookie));
+    let (_, h, _) = send(&app, create("carol", "short")).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("err=short-password"));
+    let (_, h, _) = send(&app, create("alice", "long enough pw")).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("err=exists"));
+    let (_, h, _) = send(&app, create("has space", "long enough pw")).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("err=bad-name"));
+    let (_, h, _) = send(&app, create("carol", "long enough pw")).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("ok=user-created"));
+    let carol = store.get_user_by_username("demo", "carol").unwrap().unwrap();
+    assert!(carol.password_hash.as_deref().unwrap().starts_with("$argon2"));
+
+    // seed grants for bob, then disable him: user is off and every grant is gone
+    let bob = store.get_user_by_username("demo", "bob").unwrap().unwrap();
+    store.save_session(&Session { token_hash: "sess-bob".into(), realm: "demo".into(), user_id: bob.id.clone(), auth_time: 1, expires_at: i64::MAX }).unwrap();
+    store
+        .save_refresh(&RefreshToken {
+            token_hash: "rt-bob".into(), realm: "demo".into(), client_id: "web".into(), user_id: bob.id.clone(),
+            scope: "openid offline_access".into(), expires_at: i64::MAX, auth_time: 1, family: "f1".into(), sid: None,
+        })
+        .unwrap();
+    let (_, h, _) = send(&app, post(&format!("/admin/ui/realms/demo/users/{}/toggle", bob.id), &[("csrf", &csrf)], Some(&cookie))).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("ok=user-disabled"));
+    assert!(!store.get_user_by_username("demo", "bob").unwrap().unwrap().enabled);
+    assert!(store.get_session("sess-bob").unwrap().is_none());
+    assert!(matches!(store.take_refresh("rt-bob").unwrap(), RefreshTake::Unknown), "offline tokens are revoked too");
+    let (_, h, _) = send(&app, post(&format!("/admin/ui/realms/demo/users/{}/toggle", bob.id), &[("csrf", &csrf)], Some(&cookie))).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("ok=user-enabled"));
+
+    // password reset rejects short passwords and revokes grants
+    let pw = format!("/admin/ui/realms/demo/users/{}/password", bob.id);
+    let (_, h, _) = send(&app, post(&pw, &[("csrf", &csrf), ("password", "short")], Some(&cookie))).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("err=short-password"));
+    store.save_session(&Session { token_hash: "sess-bob2".into(), realm: "demo".into(), user_id: bob.id.clone(), auth_time: 1, expires_at: i64::MAX }).unwrap();
+    let old_hash = bob.password_hash.clone();
+    let (_, h, _) = send(&app, post(&pw, &[("csrf", &csrf), ("password", "a brand new password")], Some(&cookie))).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("ok=password-set"));
+    let after = store.get_user_by_username("demo", "bob").unwrap().unwrap();
+    assert_ne!(after.password_hash, old_hash);
+    assert!(store.get_session("sess-bob2").unwrap().is_none());
+
+    // explicit "sign out everywhere"
+    store.save_session(&Session { token_hash: "sess-bob3".into(), realm: "demo".into(), user_id: bob.id.clone(), auth_time: 1, expires_at: i64::MAX }).unwrap();
+    let (_, h, _) = send(&app, post(&format!("/admin/ui/realms/demo/users/{}/revoke", bob.id), &[("csrf", &csrf)], Some(&cookie))).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("ok=grants-revoked"));
+    assert!(store.get_session("sess-bob3").unwrap().is_none());
+
+    // unknown user id
+    let (_, h, _) = send(&app, post("/admin/ui/realms/demo/users/nope/toggle", &[("csrf", &csrf)], Some(&cookie))).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("err=not-found"));
+}
+
+#[tokio::test]
+async fn spec_editor_previews_before_applying() {
+    let (app, store) = setup();
+    let (cookie, csrf) = sign_in(&app).await;
+
+    let (_, _, b) = send(&app, get("/admin/ui/realms/demo/spec", Some(&cookie))).await;
+    let yaml = between(&b, "aria-label=\"Realm spec\">", "</textarea>").replace("&quot;", "\"").replace("&#39;", "'");
+    assert!(yaml.contains("client_id: svc") && yaml.contains("username: alice"));
+    assert!(!yaml.contains("old-secret") && !yaml.contains("argon2"), "no secrets in the export");
+
+    // the exported spec is a no-op when applied unchanged
+    let (_, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "plan"), ("yaml", &yaml)], Some(&cookie))).await;
+    assert!(b.contains("0 to create, 0 to update"), "{b}");
+
+    // add a client; preview must not write
+    let edited = format!("{yaml}\n").replace("clients:\n", "clients:\n- client_id: newapp\n  public: true\n  redirect_uris: ['https://new.example.com/cb']\n");
+    let (s, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "plan"), ("yaml", &edited)], Some(&cookie))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("+ client newapp") && b.contains("Preview only"));
+    assert!(store.get_client("demo", "newapp").unwrap().is_none(), "preview must not write");
+
+    // apply writes, and the page shows stored state afterwards
+    let (_, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "apply"), ("yaml", &edited)], Some(&cookie))).await;
+    assert!(b.contains("Applied.") && b.contains("1 to create"));
+    assert!(store.get_client("demo", "newapp").unwrap().is_some());
+
+    // dropping something from the file is reported as kept, never deleted
+    let only_web = "realm: demo\nclients:\n- client_id: web\n  public: true\n  redirect_uris: ['http://localhost:3000/cb']\n";
+    let (_, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "apply"), ("yaml", only_web)], Some(&cookie))).await;
+    assert!(b.contains("kept") && b.contains("client svc") && b.contains("user alice"));
+    assert!(store.get_client("demo", "svc").unwrap().is_some());
+
+    // errors: bad YAML, validation problems (all listed), wrong realm
+    let (s, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "plan"), ("yaml", "realm: demo\nclinets: []")], Some(&cookie))).await;
+    assert!(s == StatusCode::UNPROCESSABLE_ENTITY && b.contains("clinets"));
+    let bad = "realm: demo\nclients:\n- client_id: a\n  public: true\n  redirect_uris: ['http://evil.com/cb', 'https://*.x.com/cb']\n";
+    let (s, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "apply"), ("yaml", bad)], Some(&cookie))).await;
+    assert!(s == StatusCode::UNPROCESSABLE_ENTITY && b.contains("only allowed for localhost") && b.contains("wildcards"));
+    assert!(store.get_client("demo", "a").unwrap().is_none());
+    let (s, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "apply"), ("yaml", "realm: other\n")], Some(&cookie))).await;
+    assert!(s == StatusCode::UNPROCESSABLE_ENTITY && b.contains("editing &#39;demo&#39;"));
+}
+
+#[tokio::test]
+async fn new_realm_and_secret_rotation_take_effect() {
+    let (app, store) = setup();
+    let (cookie, csrf) = sign_in(&app).await;
+
+    let (_, h, _) = send(&app, post("/admin/ui/realms", &[("csrf", &csrf), ("name", "Bad Name"), ("display_name", "")], Some(&cookie))).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("err=bad-realm"));
+    let (_, h, _) = send(&app, post("/admin/ui/realms", &[("csrf", &csrf), ("name", "demo"), ("display_name", "")], Some(&cookie))).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("err=exists"));
+    let (_, h, _) = send(&app, post("/admin/ui/realms", &[("csrf", &csrf), ("name", "acme"), ("display_name", "Acme Corp")], Some(&cookie))).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("ok=realm-created"));
+    assert_eq!(store.get_realm("acme").unwrap().unwrap().display_name, "Acme Corp");
+
+    // rotate: old secret dies immediately, new one works against the real token endpoint
+    let cc = |secret: &str| {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/realms/demo/protocol/openid-connect/token")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::AUTHORIZATION, format!("Basic {}", STANDARD.encode(format!("svc:{secret}"))))
+            .body(Body::from("grant_type=client_credentials"))
+            .unwrap()
+    };
+    let (s, _, _) = send(&app, cc("old-secret")).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, b) = send(&app, post("/admin/ui/realms/demo/clients/svc/rotate", &[("csrf", &csrf)], Some(&cookie))).await;
+    assert!(s == StatusCode::OK && b.contains("shown only once"));
+    let new_secret = between(&b, "<code class=\"secret\">", "</code>").to_string();
+    assert!(new_secret.len() >= 24);
+    assert_eq!(send(&app, cc("old-secret")).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&app, cc(&new_secret)).await.0, StatusCode::OK);
+    // the secret is not shown again anywhere
+    let (_, _, b) = send(&app, get("/admin/ui/realms/demo", Some(&cookie))).await;
+    assert!(!b.contains(&new_secret));
+    // public clients cannot be rotated
+    let (_, h, _) = send(&app, post("/admin/ui/realms/demo/clients/web/rotate", &[("csrf", &csrf)], Some(&cookie))).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("err=not-found"));
+}
+
+#[tokio::test]
+async fn audit_trail_records_logins_and_admin_actions() {
+    let (app, _) = setup();
+    // realm login events come from the OIDC side
+    let q = [("response_type", "code"), ("client_id", "web"), ("redirect_uri", "http://localhost:3000/cb"),
+             ("code_challenge", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"), ("code_challenge_method", "S256")];
+    let mut ok = q.to_vec();
+    ok.extend([("username", "alice"), ("password", "correct horse")]);
+    let mut bad = q.to_vec();
+    bad.extend([("username", "alice\nforged line"), ("password", "wrong")]);
+    send(&app, post("/realms/demo/protocol/openid-connect/auth", &ok, None)).await;
+    send(&app, post("/realms/demo/protocol/openid-connect/auth", &bad, None)).await;
+
+    let (cookie, csrf) = sign_in(&app).await;
+    send(&app, post("/admin/ui/realms/demo/clients/svc/rotate", &[("csrf", &csrf)], Some(&cookie))).await;
+
+    let (s, _, b) = send(&app, get("/admin/ui/realms/demo/audit", Some(&cookie))).await;
+    assert_eq!(s, StatusCode::OK);
+    for needle in ["login.success", "login.failure", "client.rotate_secret"] {
+        assert!(b.contains(needle), "missing {needle}");
+    }
+    assert!(!b.contains("alice\nforged"), "control characters are stripped from user-controlled fields");
+    let (_, _, b) = send(&app, get("/admin/ui/audit", Some(&cookie))).await;
+    assert!(b.contains("admin.login"), "admin sign-ins are recorded without a realm");
+
+    // same data through the bearer API
+    let req = Request::builder().uri("/admin/realms/demo/audit").header(header::AUTHORIZATION, format!("Bearer {TOKEN}")).body(Body::empty()).unwrap();
+    let (s, _, b) = send(&app, req).await;
+    assert!(s == StatusCode::OK && b.contains("login.success"));
+    let (s, _, _) = send(&app, get("/admin/realms/demo/audit", None)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn deleting_a_user_removes_everything_they_own() {
+    let (app, store) = setup();
+    let (cookie, csrf) = sign_in(&app).await;
+    let bob = store.get_user_by_username("demo", "bob").unwrap().unwrap();
+    store.save_session(&Session { token_hash: "s".into(), realm: "demo".into(), user_id: bob.id.clone(), auth_time: 1, expires_at: i64::MAX }).unwrap();
+    store
+        .save_refresh(&RefreshToken {
+            token_hash: "r".into(), realm: "demo".into(), client_id: "web".into(), user_id: bob.id.clone(),
+            scope: "openid offline_access".into(), expires_at: i64::MAX, auth_time: 1, family: "f".into(), sid: None,
+        })
+        .unwrap();
+    store
+        .add_passkey(&rampart_core::model::PasskeyRecord {
+            id: "pk1".into(), realm: "demo".into(), user_id: bob.id.clone(), name: "k".into(), data: "{}".into(), created_at: 1, last_used: None,
+        })
+        .unwrap();
+    let url = format!("/admin/ui/realms/demo/users/{}/delete", bob.id);
+
+    // the confirmation page changes nothing
+    let (s, _, b) = send(&app, get(&url, Some(&cookie))).await;
+    assert!(s == StatusCode::OK && b.contains("Delete bob?") && b.contains("1 passkey"));
+    assert!(store.get_user_by_username("demo", "bob").unwrap().is_some());
+    let (s, h, _) = send(&app, get(&url, None)).await;
+    assert!(s == StatusCode::SEE_OTHER && h[header::LOCATION] == "/admin/ui", "needs a session");
+
+    // refused without a valid CSRF token
+    let (s, _, _) = send(&app, post(&url, &[("csrf", "wrong")], Some(&cookie))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(store.get_user_by_username("demo", "bob").unwrap().is_some());
+
+    let (_, h, _) = send(&app, post(&url, &[("csrf", &csrf)], Some(&cookie))).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("ok=user-deleted"));
+    assert!(store.get_user_by_username("demo", "bob").unwrap().is_none());
+    assert!(store.get_session("s").unwrap().is_none());
+    assert!(matches!(store.take_refresh("r").unwrap(), RefreshTake::Unknown));
+    assert!(store.list_passkeys("demo", &bob.id).unwrap().is_empty());
+    assert!(store.get_user_by_username("demo", "alice").unwrap().is_some(), "other users are untouched");
+
+    // second delete: gone
+    let (_, h, _) = send(&app, post(&url, &[("csrf", &csrf)], Some(&cookie))).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("err=not-found"));
+    // and the account can no longer sign in
+    let login = post("/realms/demo/protocol/openid-connect/auth", &[
+        ("response_type", "code"), ("client_id", "web"), ("redirect_uri", "http://localhost:3000/cb"),
+        ("code_challenge", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"), ("code_challenge_method", "S256"),
+        ("username", "bob"), ("password", "bobs password")], None);
+    assert_eq!(send(&app, login).await.0, StatusCode::UNAUTHORIZED);
+
+    let (_, _, b) = send(&app, get("/admin/ui/realms/demo/audit", Some(&cookie))).await;
+    assert!(b.contains("user.delete"));
+}
+
+#[tokio::test]
+async fn delete_user_via_api() {
+    let (app, store) = setup();
+    let alice = store.get_user_by_username("demo", "alice").unwrap().unwrap();
+    let del = |id: &str, auth: Option<&str>| {
+        let mut b = Request::builder().method(Method::DELETE).uri(format!("/admin/realms/demo/users/{id}"));
+        if let Some(a) = auth {
+            b = b.header(header::AUTHORIZATION, format!("Bearer {a}"));
+        }
+        b.body(Body::empty()).unwrap()
+    };
+    assert_eq!(send(&app, del(&alice.id, None)).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&app, del(&alice.id, Some("wrong"))).await.0, StatusCode::UNAUTHORIZED);
+    assert!(store.get_user_by_username("demo", "alice").unwrap().is_some());
+    assert_eq!(send(&app, del("nope", Some(TOKEN))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&app, del(&alice.id, Some(TOKEN))).await.0, StatusCode::NO_CONTENT);
+    assert!(store.get_user_by_username("demo", "alice").unwrap().is_none());
+    assert_eq!(send(&app, del(&alice.id, Some(TOKEN))).await.0, StatusCode::NOT_FOUND);
+}

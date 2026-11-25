@@ -1,0 +1,30 @@
+[package]
+name = "rampart-oidc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rampart-core.workspace = true
+rampart-web.workspace = true
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+url.workspace = true
+base64.workspace = true
+rand.workspace = true
+jsonwebtoken = "9"
+webauthn-rs = "0.5"
+# webauthn-rs links OpenSSL; vendoring keeps the rampart binary self-contained (no libssl at runtime)
+openssl = { version = "0.10", features = ["vendored"] }
+sha2.workspace = true
+p256 = { version = "0.14", features = ["ecdsa", "pem"] }
+
+[dev-dependencies]
+rampart-store.workspace = true
+webauthn-authenticator-rs = { version = "0.5", features = ["softtoken"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
