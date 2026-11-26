@@ -10,6 +10,7 @@ use axum::{
 };
 use rampart_core::{
     audit, crypto,
+    keyring,
     model::*,
     spec::{self, Action, Change, RealmSpec, SpecError},
 };
@@ -81,8 +82,10 @@ pub(crate) fn routes() -> Router<Shared> {
         .route("/admin/ui/realms/:realm/users/:id/toggle", post(user_toggle))
         .route("/admin/ui/realms/:realm/users/:id/password", post(user_password))
         .route("/admin/ui/realms/:realm/users/:id/revoke", post(user_revoke))
+        .route("/admin/ui/realms/:realm/users/:id/unlink/:alias", post(user_unlink))
         .route("/admin/ui/realms/:realm/users/:id/delete", get(user_delete_page).post(user_delete))
         .route("/admin/ui/realms/:realm/clients/:cid/rotate", post(client_rotate))
+        .route("/admin/ui/realms/:realm/keys/rotate", post(key_rotate))
 }
 
 // ------------------------------------------------------------------ plumbing
@@ -167,6 +170,8 @@ fn flash(q: &Flash) -> String {
         Some("password-set") => Some("Password changed; the user was signed out everywhere."),
         Some("grants-revoked") => Some("All sessions and tokens of the user were revoked."),
         Some("user-deleted") => Some("User deleted."),
+        Some("identity-unlinked") => Some("Social sign-in unlinked from the account."),
+        Some("key-rotated") => Some("Signing key rotated. The previous key stays published until the tokens it signed have expired."),
         Some("realm-created") => Some("Realm created."),
         _ => None,
     };
@@ -375,8 +380,22 @@ async fn realm_page(State(st): State<Shared>, Path(realm): Path<String>, headers
     for u in users.iter().take(200) {
         let keys = st.store.list_passkeys(&realm, &u.id).map(|k| k.len()).unwrap_or(0);
         let base = format!("/admin/ui/realms/{r}/users/{}", esc(&u.id));
+        let linked: String = st
+            .store
+            .list_identities(&realm, &u.id)
+            .unwrap_or_default()
+            .iter()
+            .map(|f| {
+                format!(
+                    "<form class=\"inline\" method=\"post\" action=\"{base}/unlink/{a}\">{}{a} <button class=\"link\" type=\"submit\" title=\"Unlink\">unlink</button></form>",
+                    hidden(&csrf),
+                    a = esc(&f.alias)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("<br>");
         urow.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td><span class=\"pill {}\">{}</span></td><td>{keys}</td><td>\
+            "<tr><td>{}</td><td>{}</td><td><span class=\"pill {}\">{}</span></td><td>{keys}</td><td>{linked}</td><td>\
 <form class=\"inline\" method=\"post\" action=\"{base}/toggle\">{c}<button class=\"sm secondary\" type=\"submit\">{}</button></form> \
 <form class=\"inline\" method=\"post\" action=\"{base}/revoke\">{c}<button class=\"sm secondary\" type=\"submit\">Sign out everywhere</button></form> \
 <a href=\"{base}/delete\">Delete…</a>\
@@ -393,7 +412,7 @@ async fn realm_page(State(st): State<Shared>, Path(realm): Path<String>, headers
         "<p class=\"sub\">No users yet.</p>".to_string()
     } else {
         format!(
-            "<table><tr><th>User</th><th>Email</th><th>Status</th><th>Passkeys</th><th>Actions</th></tr>{urow}</table>{}",
+            "<table><tr><th>User</th><th>Email</th><th>Status</th><th>Passkeys</th><th>Linked sign-ins</th><th>Actions</th></tr>{urow}</table>{}",
             if users.len() > 200 { format!("<p class=\"sub\">Showing 200 of {} users.</p>", users.len()) } else { String::new() }
         )
     };
@@ -412,7 +431,65 @@ async fn realm_page(State(st): State<Shared>, Path(realm): Path<String>, headers
         flash(&q),
         hidden(&csrf)
     );
+    let inner = format!("{inner}{}{}", idp_section(&st, &rl, &realm), keys_section(&st, &rl, &csrf));
     html(StatusCode::OK, layout(&csrf, &rl.display_name, &inner))
+}
+
+fn idp_section(st: &AdminState, rl: &Realm, realm: &str) -> String {
+    let idps = st.store.list_idps(realm).unwrap_or_default();
+    if idps.is_empty() {
+        return "<h2>Social login</h2><p class=\"sub\">No identity providers. Add Google or Microsoft under <code>identity_providers</code> in the Spec tab.</p>".to_string();
+    }
+    let _ = rl;
+    let mut rows = String::new();
+    for i in &idps {
+        let what = match i.kind.as_str() {
+            "microsoft" => format!("microsoft ({})", esc(i.tenant.as_deref().unwrap_or("common"))),
+            "oidc" => format!("oidc ({})", esc(i.issuer.as_deref().unwrap_or(""))),
+            k => esc(k),
+        };
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td>{what}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}/realms/{}/broker/{}/callback</code></td></tr>",
+            esc(&i.alias),
+            esc(&i.client_id),
+            if i.auto_create { "creates accounts" } else { "existing accounts only" },
+            if keyring::is_sealed(&i.client_secret) { "encrypted" } else { "<span class=\"pill off\">plaintext</span>" },
+            esc(st.issuer_base.trim_end_matches('/')),
+            esc(realm),
+            esc(&i.alias)
+        ));
+    }
+    format!("<h2>Social login</h2><table><tr><th>Alias</th><th>Provider</th><th>Client ID</th><th>On first sign-in</th><th>Secret at rest</th><th>Redirect URI to register at the provider</th></tr>{rows}</table>")
+}
+
+fn keys_section(st: &AdminState, rl: &Realm, csrf: &str) -> String {
+    let keys = st.store.list_keys(&rl.name).unwrap_or_default();
+    let (now, grace) = (crypto::now(), rl.access_token_ttl_secs + 300);
+    let mut rows = String::new();
+    for k in &keys {
+        let status = match k.retired_at {
+            None => "active (signs new tokens)".to_string(),
+            Some(t) if now < t + grace => format!("retired, still published until {} UTC", ymdhms(t + grace)),
+            Some(_) => "retired, no longer published".to_string(),
+        };
+        rows.push_str(&format!(
+            "<tr><td>#{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            k.id,
+            ymdhms(k.created_at),
+            esc(&status),
+            if keyring::is_sealed(&k.pem) { "encrypted" } else { "<span class=\"pill off\">plaintext</span>" }
+        ));
+    }
+    let table = if keys.is_empty() {
+        "<p class=\"sub\">No key yet: one is created the first time the realm signs a token.</p>".to_string()
+    } else {
+        format!("<table><tr><th>Key</th><th>Created (UTC)</th><th>Status</th><th>At rest</th></tr>{rows}</table>")
+    };
+    format!(
+        "<h2>Signing keys</h2>{table}<form method=\"post\" action=\"/admin/ui/realms/{}/keys/rotate\" style=\"margin-top:.75rem\">{}<button class=\"sm secondary\" type=\"submit\">Rotate signing key</button></form>",
+        esc(&rl.name),
+        hidden(csrf)
+    )
 }
 
 // ------------------------------------------------------------------ user actions
@@ -532,6 +609,24 @@ async fn user_password(State(st): State<Shared>, Path((realm, id)): Path<(String
     back(&realm, "ok=password-set")
 }
 
+async fn user_unlink(State(st): State<Shared>, Path((realm, id, alias)): Path<(String, String, String)>, headers: HeaderMap, Form(f): Form<CsrfForm>) -> Response {
+    if let Err(r) = check(&st, &headers, &f.csrf) {
+        return r;
+    }
+    let u = match load_user(&st, &realm, &id) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    match st.store.unlink_identity(&realm, &u.id, &alias) {
+        Ok(true) => {
+            audit::log(st.store.as_ref(), Some(&realm), "admin", "user.unlink", &format!("{}: {alias}", u.username));
+            back(&realm, "ok=identity-unlinked")
+        }
+        Ok(false) => back(&realm, "err=not-found"),
+        Err(e) => internal(e),
+    }
+}
+
 async fn user_revoke(State(st): State<Shared>, Path((realm, id)): Path<(String, String)>, headers: HeaderMap, Form(f): Form<CsrfForm>) -> Response {
     if let Err(r) = check(&st, &headers, &f.csrf) {
         return r;
@@ -590,6 +685,20 @@ async fn user_delete(State(st): State<Shared>, Path((realm, id)): Path<(String, 
     }
     audit::log(st.store.as_ref(), Some(&realm), "admin", "user.delete", &u.username);
     back(&realm, "ok=user-deleted")
+}
+
+async fn key_rotate(State(st): State<Shared>, Path(realm): Path<String>, headers: HeaderMap, Form(f): Form<CsrfForm>) -> Response {
+    if let Err(r) = check(&st, &headers, &f.csrf) {
+        return r;
+    }
+    if let Err(r) = realm_or_404(&st, &realm) {
+        return r;
+    }
+    if let Err(e) = keyring::rotate(st.store.as_ref(), st.master_key.as_ref(), &realm, crypto::now()) {
+        return internal(e);
+    }
+    audit::log(st.store.as_ref(), Some(&realm), "admin", "key.rotate", "manual");
+    back(&realm, "ok=key-rotated")
 }
 
 async fn client_rotate(State(st): State<Shared>, Path((realm, cid)): Path<(String, String)>, headers: HeaderMap, Form(f): Form<CsrfForm>) -> Response {
@@ -710,8 +819,8 @@ async fn spec_post(State(st): State<Shared>, Path(realm): Path<String>, headers:
         return err_box(&format!("The file describes realm '{}' but you are editing '{realm}'.", spec.realm));
     }
     let dry = f.action != "apply";
-    let (store, sp) = (st.store.clone(), spec.clone());
-    let changes = match tokio::task::spawn_blocking(move || spec::apply(store.as_ref(), &sp, dry)).await {
+    let (store, sp, master) = (st.store.clone(), spec.clone(), st.master_key.clone());
+    let changes = match tokio::task::spawn_blocking(move || spec::apply_with(store.as_ref(), &sp, dry, master.as_ref())).await {
         Ok(Ok(c)) => c,
         Ok(Err(e @ SpecError::Invalid(_))) => return err_box(&e.to_string()),
         Ok(Err(e)) => return internal(e),
@@ -725,6 +834,8 @@ async fn spec_post(State(st): State<Shared>, Path(realm): Path<String>, headers:
     // things present in the realm that the file does not mention
     let (fc, fu): (HashSet<_>, HashSet<_>) = (spec.clients.iter().map(|c| c.client_id.clone()).collect(), spec.users.iter().map(|u| u.username.clone()).collect());
     let mut orphans: Vec<String> = current.clients.iter().filter(|c| !fc.contains(&c.client_id)).map(|c| format!("client {}", c.client_id)).collect();
+    let fi: HashSet<_> = spec.identity_providers.iter().map(|p| p.alias.clone()).collect();
+    orphans.extend(current.identity_providers.iter().filter(|p| !fi.contains(&p.alias)).map(|p| format!("identity provider {}", p.alias)));
     orphans.extend(current.users.iter().filter(|u| !fu.contains(&u.username)).map(|u| format!("user {}", u.username)));
     if !dry {
         let n = |a: Action| changes.iter().filter(|c| c.action == a).count();

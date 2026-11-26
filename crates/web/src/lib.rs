@@ -7,6 +7,8 @@ pub struct LoginView<'a> {
     pub error: Option<&'a str>,
     pub username: &'a str,
     pub hidden: &'a [(&'static str, String)],
+    /// Social sign-in options as (label, href).
+    pub social: &'a [(String, String)],
 }
 
 pub fn esc(s: &str) -> String {
@@ -33,6 +35,8 @@ label{display:block;font-weight:600;margin:1rem 0 .25rem}
 input{width:100%;padding:.7rem .8rem;border:1px solid var(--border);border-radius:8px;background:transparent;color:inherit;font:inherit}
 input:focus-visible,button:focus-visible{outline:3px solid color-mix(in srgb,var(--accent) 45%,transparent);outline-offset:1px}
 button{width:100%;margin-top:1.5rem;padding:.8rem;border:0;border-radius:8px;background:var(--accent);color:var(--accent-fg);font:inherit;font-weight:600;cursor:pointer}
+a.btn{display:block;text-align:center;text-decoration:none;margin-top:.75rem;padding:.8rem;border-radius:8px;font-weight:600;border:1px solid var(--border);color:var(--accent)}
+p.or{text-align:center;color:var(--muted);margin:1.25rem 0 0}
 .secondary{background:transparent;color:var(--accent);border:1px solid var(--border);margin-top:.75rem}
 h2{font-size:1.05rem;margin:1.5rem 0 .5rem}ul.keys{list-style:none;padding:0;margin:0}
 ul.keys li{display:flex;justify-content:space-between;align-items:center;gap:1rem;padding:.6rem 0;border-top:1px solid var(--border)}
@@ -92,10 +96,44 @@ pub fn login_page(v: &LoginView) -> String {
         if v.username.is_empty() { "" } else { "autofocus" },
         passkey_button(v.realm_slug),
     ));
+    b.push_str(&social_html(v.social));
     if let Some(slug) = v.realm_slug {
         b.push_str(&format!("<script src=\"/realms/{}/static/passkey.js\" defer></script>", esc(slug)));
     }
     shell("Sign in", &b)
+}
+
+fn social_html(links: &[(String, String)]) -> String {
+    if links.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from("<p class=\"or\">or</p>");
+    for (label, href) in links {
+        s.push_str(&format!("<a class=\"btn\" href=\"{}\">{}</a>", esc(href), esc(label)));
+    }
+    s
+}
+
+/// Asks the person to prove they own the local account an external identity matches.
+pub fn link_page(realm_name: &str, provider: &str, email: &str, username: &str, ticket: &str, action: &str, error: Option<&str>) -> String {
+    let e = error.map(|m| format!("<div class=\"err\" role=\"alert\">{}</div>", esc(m))).unwrap_or_default();
+    shell(
+        "Link your account",
+        &format!(
+            "<h1>Link your {p} account</h1><p class=\"sub\">{r}</p>{e}\
+<p>The {p} account <strong>{em}</strong> matches the existing account <strong>{u}</strong>. Enter that account's password once to link them; afterwards {p} signs you in directly.</p>\
+<form method=\"post\" action=\"{a}\"><input type=\"hidden\" name=\"ticket\" value=\"{t}\">\
+<label for=\"u\">Username</label><input id=\"u\" name=\"username\" value=\"{u}\" autocomplete=\"username\" autocapitalize=\"none\" required>\
+<label for=\"p\">Password</label><input id=\"p\" name=\"password\" type=\"password\" autocomplete=\"current-password\" required autofocus>\
+<button type=\"submit\">Link and sign in</button></form>",
+            p = esc(provider),
+            r = esc(realm_name),
+            em = esc(email),
+            u = esc(username),
+            a = esc(action),
+            t = esc(ticket),
+        ),
+    )
 }
 
 fn passkey_button(slug: Option<&str>) -> String {
@@ -198,7 +236,7 @@ mod tests {
     #[test]
     fn escapes_user_input() {
         let hidden = [("state", "\"><script>x</script>".to_string())];
-        let html = login_page(&LoginView { realm_name: "<b>", realm_slug: None, error: Some("<i>"), username: "\"", hidden: &hidden });
+        let html = login_page(&LoginView { realm_name: "<b>", realm_slug: None, error: Some("<i>"), username: "\"", hidden: &hidden, social: &[("<b>".into(), "/x?a=1&b=2".into())] });
         assert!(!html.contains("<script>x"));
         assert!(!html.contains("<b>"));
     }

@@ -1,9 +1,11 @@
 //! OpenID Connect provider endpoints, wire-compatible with Keycloak's URL layout:
 //! `/realms/{realm}/protocol/openid-connect/{auth,token,certs,userinfo,revoke,token/introspect}`.
 mod authorize;
+mod broker;
 mod keys;
 mod limiter;
 mod passkey;
+pub mod upstream;
 mod token;
 
 use axum::{
@@ -24,8 +26,14 @@ pub struct AppState {
     pub issuer_base: String,
     /// Take the client IP from the right-most `X-Forwarded-For` entry. Enable only behind a proxy you control.
     pub trust_proxy: bool,
+    /// Seals signing keys at rest when set.
+    pub master_key: Option<rampart_core::keyring::MasterKey>,
     pub(crate) limiter: limiter::Limiter,
     pub(crate) ceremonies: passkey::Ceremonies,
+    /// Outbound HTTP used for social login; replaceable in tests.
+    pub http: Arc<dyn upstream::UpstreamHttp>,
+    pub(crate) upstream: upstream::UpstreamCache,
+    pub(crate) broker: broker::Broker,
 }
 
 /// Client IP as seen by the throttle; stamped on every request by `stamp_ip`.
@@ -50,7 +58,15 @@ async fn stamp_ip(State(st): State<Shared>, mut req: Request, next: Next) -> Res
 
 impl AppState {
     pub fn new(store: Arc<dyn Store>, issuer_base: impl Into<String>, trust_proxy: bool) -> Self {
-        Self { store, issuer_base: issuer_base.into(), trust_proxy, limiter: limiter::Limiter::default(), ceremonies: passkey::Ceremonies::default() }
+        Self { store, issuer_base: issuer_base.into(), trust_proxy, master_key: None, limiter: limiter::Limiter::default(), ceremonies: passkey::Ceremonies::default(), http: Arc::new(upstream::ReqwestHttp::new()), upstream: upstream::UpstreamCache::default(), broker: broker::Broker::default() }
+    }
+    pub fn with_http(mut self, http: Arc<dyn upstream::UpstreamHttp>) -> Self {
+        self.http = http;
+        self
+    }
+    pub fn with_master_key(mut self, key: Option<rampart_core::keyring::MasterKey>) -> Self {
+        self.master_key = key;
+        self
     }
     pub(crate) fn secure_cookies(&self) -> bool {
         self.issuer_base.starts_with("https://")
@@ -80,6 +96,9 @@ pub fn router(state: Shared) -> Router {
         .route(&format!("{p}/passkey/start"), post(passkey::login_start))
         .route(&format!("{p}/passkey/finish"), post(passkey::login_finish))
         .route("/realms/:realm/static/passkey.js", get(passkey::script))
+        .route("/realms/:realm/broker/:alias/login", get(broker::login))
+        .route("/realms/:realm/broker/:alias/callback", get(broker::callback))
+        .route("/realms/:realm/broker/:alias/link", post(broker::link))
         .layer(middleware::from_fn_with_state(state.clone(), stamp_ip))
         .with_state(state)
 }
@@ -130,13 +149,13 @@ async fn discovery(State(st): State<Shared>, Path(realm): Path<String>) -> Respo
 }
 
 async fn certs(State(st): State<Shared>, Path(realm): Path<String>) -> Response {
-    match st.store.get_realm(&realm) {
-        Ok(Some(_)) => {}
+    let rl = match st.store.get_realm(&realm) {
+        Ok(Some(r)) => r,
         Ok(None) => return json_nostore(StatusCode::NOT_FOUND, json!({"error":"realm_not_found"})),
         Err(e) => return internal(e),
-    }
-    match keys::load_or_create(st.store.as_ref(), &realm) {
-        Ok(k) => axum::Json(json!({ "keys": [k.jwk()] })).into_response(),
+    };
+    match keys::load(&st, &rl) {
+        Ok(k) => axum::Json(k.jwks()).into_response(),
         Err(e) => internal(e),
     }
 }

@@ -48,7 +48,18 @@ CREATE TABLE IF NOT EXISTS audit(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, realm TEXT, actor TEXT NOT NULL,
   action TEXT NOT NULL, detail TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS audit_ts ON audit(ts);
-CREATE TABLE IF NOT EXISTS signing_keys(realm TEXT PRIMARY KEY, pem TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS identity_providers(
+  realm TEXT NOT NULL, alias TEXT NOT NULL, kind TEXT NOT NULL, client_id TEXT NOT NULL,
+  client_secret TEXT NOT NULL, issuer TEXT, tenant TEXT, allowed_domains TEXT NOT NULL,
+  auto_create INTEGER NOT NULL, PRIMARY KEY(realm, alias));
+CREATE TABLE IF NOT EXISTS federated_identities(
+  realm TEXT NOT NULL, alias TEXT NOT NULL, subject TEXT NOT NULL, user_id TEXT NOT NULL,
+  email TEXT, created_at INTEGER NOT NULL, last_login INTEGER, PRIMARY KEY(realm, alias, subject));
+CREATE INDEX IF NOT EXISTS federated_user ON federated_identities(realm, user_id);
+CREATE TABLE IF NOT EXISTS realm_keys(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, realm TEXT NOT NULL, pem TEXT NOT NULL,
+  created_at INTEGER NOT NULL, retired_at INTEGER);
+CREATE INDEX IF NOT EXISTS realm_keys_realm ON realm_keys(realm);
 ";
 
 impl SqliteStore {
@@ -71,6 +82,20 @@ impl SqliteStore {
             }
         }
         conn.execute_batch(SCHEMA).map_err(e)?;
+        // v0.2/v0.3 kept one key per realm in `signing_keys`; carry it over as the active key (its age is
+        // unknown, so the rotation clock starts now) and drop the old table.
+        let legacy: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='signing_keys'", [], |r| r.get(0))
+            .map_err(e)?;
+        if legacy > 0 {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+            conn.execute(
+                "INSERT INTO realm_keys(realm,pem,created_at) SELECT realm,pem,?1 FROM signing_keys WHERE realm NOT IN (SELECT realm FROM realm_keys)",
+                [now],
+            )
+            .map_err(e)?;
+            conn.execute_batch("DROP TABLE signing_keys;").map_err(e)?;
+        }
         Ok(Self { conn: Mutex::new(conn) })
     }
     fn c(&self) -> MutexGuard<'_, Connection> {
@@ -97,6 +122,36 @@ fn user_row(r: &Row) -> rusqlite::Result<User> {
         email: r.get(3)?,
         password_hash: r.get(4)?,
         enabled: r.get::<_, i64>(5)? != 0,
+    })
+}
+
+const IDP_COLS: &str = "realm, alias, kind, client_id, client_secret, issuer, tenant, allowed_domains, auto_create";
+const FED_COLS: &str = "realm, alias, subject, user_id, email, created_at, last_login";
+
+fn idp_row(r: &Row) -> rusqlite::Result<IdentityProvider> {
+    let domains: String = r.get(7)?;
+    Ok(IdentityProvider {
+        realm: r.get(0)?,
+        alias: r.get(1)?,
+        kind: r.get(2)?,
+        client_id: r.get(3)?,
+        client_secret: r.get(4)?,
+        issuer: r.get(5)?,
+        tenant: r.get(6)?,
+        allowed_domains: serde_json::from_str(&domains).unwrap_or_default(),
+        auto_create: r.get::<_, i64>(8)? != 0,
+    })
+}
+
+fn fed_row(r: &Row) -> rusqlite::Result<FederatedIdentity> {
+    Ok(FederatedIdentity {
+        realm: r.get(0)?,
+        alias: r.get(1)?,
+        subject: r.get(2)?,
+        user_id: r.get(3)?,
+        email: r.get(4)?,
+        created_at: r.get(5)?,
+        last_login: r.get(6)?,
     })
 }
 
@@ -252,7 +307,7 @@ impl Store for SqliteStore {
     fn delete_user(&self, realm: &str, user_id: &str) -> StoreResult<bool> {
         let mut c = self.c();
         let tx = c.transaction().map_err(e)?;
-        for table in ["sessions", "refresh_tokens", "passkeys", "auth_codes"] {
+        for table in ["sessions", "refresh_tokens", "passkeys", "auth_codes", "federated_identities"] {
             tx.execute(&format!("DELETE FROM {table} WHERE realm=?1 AND user_id=?2"), params![realm, user_id]).map_err(e)?;
         }
         let n = tx.execute("DELETE FROM users WHERE realm=?1 AND id=?2", params![realm, user_id]).map_err(e)?;
@@ -363,18 +418,41 @@ impl Store for SqliteStore {
         self.c().execute("DELETE FROM refresh_tokens WHERE sid=?1", [sid]).map(|_| ()).map_err(e)
     }
 
-    fn signing_key(&self, realm: &str) -> StoreResult<Option<String>> {
-        self.c()
-            .query_row("SELECT pem FROM signing_keys WHERE realm=?1", [realm], |r| r.get(0))
-            .optional()
-            .map_err(e)
+    fn list_keys(&self, realm: &str) -> StoreResult<Vec<KeyRecord>> {
+        let c = self.c();
+        let mut st = c
+            .prepare("SELECT id,realm,pem,created_at,retired_at FROM realm_keys WHERE realm=?1 ORDER BY id DESC")
+            .map_err(e)?;
+        let rows = st
+            .query_map([realm], |r| {
+                Ok(KeyRecord { id: r.get(0)?, realm: r.get(1)?, pem: r.get(2)?, created_at: r.get(3)?, retired_at: r.get(4)? })
+            })
+            .map_err(e)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(e)
     }
 
-    fn ensure_signing_key(&self, realm: &str, candidate_pem: &str) -> StoreResult<String> {
-        let c = self.c();
-        c.execute("INSERT OR IGNORE INTO signing_keys(realm,pem) VALUES(?1,?2)", params![realm, candidate_pem])
+    fn ensure_active_key(&self, realm: &str, candidate_pem: &str, now: i64) -> StoreResult<()> {
+        let mut c = self.c();
+        let tx = c.transaction().map_err(e)?;
+        let active: i64 = tx
+            .query_row("SELECT count(*) FROM realm_keys WHERE realm=?1 AND retired_at IS NULL", [realm], |r| r.get(0))
             .map_err(e)?;
-        c.query_row("SELECT pem FROM signing_keys WHERE realm=?1", [realm], |r| r.get(0)).map_err(e)
+        if active == 0 {
+            tx.execute("INSERT INTO realm_keys(realm,pem,created_at) VALUES(?1,?2,?3)", params![realm, candidate_pem, now]).map_err(e)?;
+        }
+        tx.commit().map_err(e)
+    }
+
+    fn rotate_key(&self, realm: &str, new_pem: &str, now: i64) -> StoreResult<()> {
+        let mut c = self.c();
+        let tx = c.transaction().map_err(e)?;
+        tx.execute("UPDATE realm_keys SET retired_at=?2 WHERE realm=?1 AND retired_at IS NULL", params![realm, now]).map_err(e)?;
+        tx.execute("INSERT INTO realm_keys(realm,pem,created_at) VALUES(?1,?2,?3)", params![realm, new_pem, now]).map_err(e)?;
+        tx.commit().map_err(e)
+    }
+
+    fn set_key_pem(&self, id: i64, pem: &str) -> StoreResult<()> {
+        self.c().execute("UPDATE realm_keys SET pem=?2 WHERE id=?1", params![id, pem]).map(|_| ()).map_err(e)
     }
 
     fn add_passkey(&self, p: &PasskeyRecord) -> StoreResult<()> {
@@ -422,6 +500,96 @@ impl Store for SqliteStore {
             .map_err(e)
     }
 
+    fn upsert_idp(&self, p: &IdentityProvider) -> StoreResult<()> {
+        let domains = serde_json::to_string(&p.allowed_domains).map_err(|x| StoreError(x.to_string()))?;
+        self.c()
+            .execute(
+                "INSERT INTO identity_providers(realm,alias,kind,client_id,client_secret,issuer,tenant,allowed_domains,auto_create)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                 ON CONFLICT(realm,alias) DO UPDATE SET kind=?3,client_id=?4,client_secret=?5,issuer=?6,tenant=?7,allowed_domains=?8,auto_create=?9",
+                params![p.realm, p.alias, p.kind, p.client_id, p.client_secret, p.issuer, p.tenant, domains, p.auto_create as i64],
+            )
+            .map(|_| ())
+            .map_err(e)
+    }
+
+    fn list_idps(&self, realm: &str) -> StoreResult<Vec<IdentityProvider>> {
+        let c = self.c();
+        let mut st = c.prepare(&format!("SELECT {IDP_COLS} FROM identity_providers WHERE realm=?1 ORDER BY alias")).map_err(e)?;
+        let rows = st.query_map([realm], idp_row).map_err(e)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(e)
+    }
+
+    fn get_idp(&self, realm: &str, alias: &str) -> StoreResult<Option<IdentityProvider>> {
+        self.c()
+            .query_row(&format!("SELECT {IDP_COLS} FROM identity_providers WHERE realm=?1 AND alias=?2"), params![realm, alias], idp_row)
+            .optional()
+            .map_err(e)
+    }
+
+    fn set_idp_secret(&self, realm: &str, alias: &str, secret: &str) -> StoreResult<()> {
+        self.c()
+            .execute("UPDATE identity_providers SET client_secret=?3 WHERE realm=?1 AND alias=?2", params![realm, alias, secret])
+            .map(|_| ())
+            .map_err(e)
+    }
+
+    fn find_identity(&self, realm: &str, alias: &str, subject: &str) -> StoreResult<Option<FederatedIdentity>> {
+        self.c()
+            .query_row(
+                &format!("SELECT {FED_COLS} FROM federated_identities WHERE realm=?1 AND alias=?2 AND subject=?3"),
+                params![realm, alias, subject],
+                fed_row,
+            )
+            .optional()
+            .map_err(e)
+    }
+
+    fn link_identity(&self, f: &FederatedIdentity) -> StoreResult<bool> {
+        self.c()
+            .execute(
+                "INSERT OR IGNORE INTO federated_identities(realm,alias,subject,user_id,email,created_at,last_login) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![f.realm, f.alias, f.subject, f.user_id, f.email, f.created_at, f.last_login],
+            )
+            .map(|n| n > 0)
+            .map_err(e)
+    }
+
+    fn list_identities(&self, realm: &str, user_id: &str) -> StoreResult<Vec<FederatedIdentity>> {
+        let c = self.c();
+        let mut st = c
+            .prepare(&format!("SELECT {FED_COLS} FROM federated_identities WHERE realm=?1 AND user_id=?2 ORDER BY alias"))
+            .map_err(e)?;
+        let rows = st.query_map(params![realm, user_id], fed_row).map_err(e)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(e)
+    }
+
+    fn unlink_identity(&self, realm: &str, user_id: &str, alias: &str) -> StoreResult<bool> {
+        self.c()
+            .execute("DELETE FROM federated_identities WHERE realm=?1 AND user_id=?2 AND alias=?3", params![realm, user_id, alias])
+            .map(|n| n > 0)
+            .map_err(e)
+    }
+
+    fn touch_identity(&self, realm: &str, alias: &str, subject: &str, now: i64) -> StoreResult<()> {
+        self.c()
+            .execute(
+                "UPDATE federated_identities SET last_login=?4 WHERE realm=?1 AND alias=?2 AND subject=?3",
+                params![realm, alias, subject, now],
+            )
+            .map(|_| ())
+            .map_err(e)
+    }
+
+    fn find_users_by_email(&self, realm: &str, email: &str) -> StoreResult<Vec<User>> {
+        let c = self.c();
+        let mut st = c
+            .prepare(&format!("SELECT {USER_COLS} FROM users WHERE realm=?1 AND lower(email)=lower(?2) ORDER BY username"))
+            .map_err(e)?;
+        let rows = st.query_map(params![realm, email], user_row).map_err(e)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(e)
+    }
+
     fn save_session(&self, x: &Session) -> StoreResult<()> {
         self.c()
             .execute(
@@ -461,6 +629,8 @@ impl Store for SqliteStore {
         let a = c.execute("DELETE FROM auth_codes WHERE expires_at<?1", [now]).map_err(e)?;
         let b = c.execute("DELETE FROM refresh_tokens WHERE expires_at<?1", [now]).map_err(e)?;
         let aud = c.execute("DELETE FROM audit WHERE ts<?1", [now - 180 * 86400]).map_err(e)?;
-        Ok(a + b + sess + aud)
+        // retired signing keys: far beyond any token lifetime
+        let keys = c.execute("DELETE FROM realm_keys WHERE retired_at IS NOT NULL AND retired_at<?1", [now - 90 * 86400]).map_err(e)?;
+        Ok(a + b + sess + aud + keys)
     }
 }

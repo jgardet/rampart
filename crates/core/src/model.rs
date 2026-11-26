@@ -80,6 +80,48 @@ pub struct AuditEvent {
     pub detail: String,
 }
 
+/// A realm signing key as stored: `pem` is plaintext or `enc:v1:...` (sealed with the master key).
+#[derive(Debug, Clone)]
+pub struct KeyRecord {
+    pub id: i64,
+    pub realm: String,
+    pub pem: String,
+    pub created_at: i64,
+    /// `None` for the single active key; retired keys stay published until their tokens have expired.
+    pub retired_at: Option<i64>,
+}
+
+/// An upstream identity provider (Google, Microsoft or any OIDC issuer) users can sign in with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IdentityProvider {
+    pub realm: String,
+    pub alias: String,
+    /// `google`, `microsoft` or `oidc`.
+    pub kind: String,
+    pub client_id: String,
+    /// Plaintext, or `enc:v1:...` when sealed with the master key.
+    pub client_secret: String,
+    /// Required for `oidc`.
+    pub issuer: Option<String>,
+    /// `microsoft` only: `common`, `organizations`, `consumers` or a tenant id.
+    pub tenant: Option<String>,
+    pub allowed_domains: Vec<String>,
+    /// Create a local account on first sign-in when nothing matches.
+    pub auto_create: bool,
+}
+
+/// Links a user to an account at an identity provider. Keyed by the provider's stable subject, never by e-mail.
+#[derive(Debug, Clone)]
+pub struct FederatedIdentity {
+    pub realm: String,
+    pub alias: String,
+    pub subject: String,
+    pub user_id: String,
+    pub email: Option<String>,
+    pub created_at: i64,
+    pub last_login: Option<i64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Session {
     pub token_hash: String,

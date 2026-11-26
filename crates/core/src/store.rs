@@ -56,15 +56,33 @@ pub trait Store: Send + Sync {
     fn delete_family(&self, family: &str) -> StoreResult<()>;
     fn delete_refresh_by_session(&self, sid: &str) -> StoreResult<()>;
 
-    fn signing_key(&self, realm: &str) -> StoreResult<Option<String>>;
-    /// Store `candidate_pem` if the realm has no key yet; always return the key that is stored.
-    fn ensure_signing_key(&self, realm: &str, candidate_pem: &str) -> StoreResult<String>;
+    /// All keys of a realm, newest first. The active key is the one with `retired_at == None`.
+    fn list_keys(&self, realm: &str) -> StoreResult<Vec<KeyRecord>>;
+    /// Inserts `candidate_pem` as the active key unless the realm already has one (race-safe).
+    fn ensure_active_key(&self, realm: &str, candidate_pem: &str, now: i64) -> StoreResult<()>;
+    /// Atomically retires the active key (at `now`) and inserts `new_pem` as the new active key.
+    fn rotate_key(&self, realm: &str, new_pem: &str, now: i64) -> StoreResult<()>;
+    fn set_key_pem(&self, id: i64, pem: &str) -> StoreResult<()>;
 
     fn add_passkey(&self, p: &PasskeyRecord) -> StoreResult<()>;
     fn list_passkeys(&self, realm: &str, user_id: &str) -> StoreResult<Vec<PasskeyRecord>>;
     fn update_passkey(&self, realm: &str, id: &str, data: &str, last_used: i64) -> StoreResult<()>;
     /// Returns whether a credential was removed.
     fn delete_passkey(&self, realm: &str, user_id: &str, id: &str) -> StoreResult<bool>;
+
+    fn upsert_idp(&self, p: &IdentityProvider) -> StoreResult<()>;
+    fn list_idps(&self, realm: &str) -> StoreResult<Vec<IdentityProvider>>;
+    fn get_idp(&self, realm: &str, alias: &str) -> StoreResult<Option<IdentityProvider>>;
+    fn set_idp_secret(&self, realm: &str, alias: &str, secret: &str) -> StoreResult<()>;
+
+    fn find_identity(&self, realm: &str, alias: &str, subject: &str) -> StoreResult<Option<FederatedIdentity>>;
+    /// Returns false (and stores nothing) when that provider subject is already linked.
+    fn link_identity(&self, f: &FederatedIdentity) -> StoreResult<bool>;
+    fn list_identities(&self, realm: &str, user_id: &str) -> StoreResult<Vec<FederatedIdentity>>;
+    fn unlink_identity(&self, realm: &str, user_id: &str, alias: &str) -> StoreResult<bool>;
+    fn touch_identity(&self, realm: &str, alias: &str, subject: &str, now: i64) -> StoreResult<()>;
+    /// Case-insensitive; e-mail addresses are not unique, so this can return several users.
+    fn find_users_by_email(&self, realm: &str, email: &str) -> StoreResult<Vec<User>>;
 
     fn save_session(&self, s: &Session) -> StoreResult<()>;
     fn get_session(&self, token_hash: &str) -> StoreResult<Option<Session>>;

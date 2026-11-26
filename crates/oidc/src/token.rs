@@ -1,11 +1,12 @@
-use crate::{authorize::verify_pw, json_nostore, keys, Shared};
+use crate::{authorize::verify_pw, json_nostore, keys, ClientIp, Shared};
 use axum::{
     extract::{Path, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    Form,
+    Extension, Form,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
+use rampart_core::limiter::{MAX_CLIENT_FAILS, MAX_IP_FAILS};
 use rampart_core::store::RefreshTake;
 use rampart_core::{crypto, model::*};
 use serde::{Deserialize, Serialize};
@@ -28,18 +29,27 @@ pub struct OAuthErr {
     status: StatusCode,
     error: &'static str,
     desc: String,
+    retry_after: Option<i64>,
 }
 type R<T> = Result<T, OAuthErr>;
 
 impl OAuthErr {
     fn bad(error: &'static str, desc: &str) -> Self {
-        Self { status: StatusCode::BAD_REQUEST, error, desc: desc.into() }
+        Self { status: StatusCode::BAD_REQUEST, error, desc: desc.into(), retry_after: None }
     }
     fn client(desc: &str) -> Self {
-        Self { status: StatusCode::UNAUTHORIZED, error: "invalid_client", desc: desc.into() }
+        Self { status: StatusCode::UNAUTHORIZED, error: "invalid_client", desc: desc.into(), retry_after: None }
     }
     fn bearer(desc: &str) -> Self {
-        Self { status: StatusCode::UNAUTHORIZED, error: "invalid_token", desc: desc.into() }
+        Self { status: StatusCode::UNAUTHORIZED, error: "invalid_token", desc: desc.into(), retry_after: None }
+    }
+    fn throttled(secs: i64) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            error: "too_many_requests",
+            desc: "too many failed client authentications; retry later".into(),
+            retry_after: Some(secs),
+        }
     }
 }
 impl IntoResponse for OAuthErr {
@@ -53,12 +63,17 @@ impl IntoResponse for OAuthErr {
         if let Some(w) = www {
             r.headers_mut().insert(header::WWW_AUTHENTICATE, w.parse().unwrap());
         }
+        if let Some(secs) = self.retry_after {
+            if let Ok(hv) = secs.to_string().parse() {
+                r.headers_mut().insert(header::RETRY_AFTER, hv);
+            }
+        }
         r
     }
 }
 fn ierr<E: std::fmt::Display>(e: E) -> OAuthErr {
     tracing::error!("internal error: {e}");
-    OAuthErr { status: StatusCode::INTERNAL_SERVER_ERROR, error: "server_error", desc: "internal error".into() }
+    OAuthErr { status: StatusCode::INTERNAL_SERVER_ERROR, error: "server_error", desc: "internal error".into(), retry_after: None }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -95,7 +110,7 @@ fn formdec(s: &str) -> String {
     url::form_urlencoded::parse(format!("v={s}").as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default()
 }
 
-async fn authenticate_client(st: &Shared, realm: &str, h: &HeaderMap, f: &TokenForm) -> R<Client> {
+async fn authenticate_client(st: &Shared, realm: &str, h: &HeaderMap, f: &TokenForm, ip: &str) -> R<Client> {
     let basic = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Basic "));
     let (id, secret) = match basic {
         Some(b64) => {
@@ -109,18 +124,31 @@ async fn authenticate_client(st: &Shared, realm: &str, h: &HeaderMap, f: &TokenF
             f.client_secret.clone(),
         ),
     };
-    let client = st
-        .store
-        .get_client(realm, &id)
-        .map_err(ierr)?
-        .ok_or_else(|| OAuthErr::client("unknown client"))?;
+    // failed secret checks are throttled per (client, source IP) and per source IP, before any hashing
+    let now = crypto::now();
+    let (ckey, ikey) = (format!("c:{realm}:{id}:{ip}"), format!("ip:{ip}"));
+    if let Some(secs) = st.limiter.blocked(&ckey, MAX_CLIENT_FAILS, now).max(st.limiter.blocked(&ikey, MAX_IP_FAILS, now)) {
+        return Err(OAuthErr::throttled(secs));
+    }
+    let fail = |why: &str| {
+        st.limiter.fail(&ckey, now);
+        st.limiter.fail(&ikey, now);
+        rampart_core::audit::log(st.store.as_ref(), Some(realm), &id, "client.auth_failure", &format!("{why}; ip={ip}"));
+        OAuthErr::client("invalid client credentials")
+    };
+    let Some(client) = st.store.get_client(realm, &id).map_err(ierr)? else {
+        // burn comparable CPU so unknown and known clients look alike
+        let _ = verify_pw(secret.unwrap_or_default(), None).await;
+        return Err(fail("unknown client"));
+    };
     if client.public {
         return Ok(client);
     }
-    let secret = secret.ok_or_else(|| OAuthErr::client("client_secret required"))?;
+    let Some(secret) = secret else { return Err(fail("no secret")) };
     if !verify_pw(secret, client.secret_hash.clone()).await {
-        return Err(OAuthErr::client("invalid client credentials"));
+        return Err(fail("bad secret"));
     }
+    st.limiter.clear(&ckey);
     Ok(client)
 }
 
@@ -144,7 +172,7 @@ fn issue(
     family: Option<String>,
     sid: Option<String>,
 ) -> R<Value> {
-    let key = keys::load_or_create(st.store.as_ref(), &rl.name).map_err(ierr)?;
+    let key = keys::load(st, rl).map_err(ierr)?;
     let iss = st.issuer(&rl.name);
     let now = crypto::now();
     let sub = user.map(|u| u.id.clone()).unwrap_or_else(|| client.client_id.clone());
@@ -203,16 +231,16 @@ fn issue(
     Ok(resp)
 }
 
-pub async fn token(State(st): State<Shared>, Path(realm): Path<String>, headers: HeaderMap, Form(f): Form<TokenForm>) -> Response {
-    match token_inner(&st, &realm, &headers, f).await {
+pub async fn token(State(st): State<Shared>, Path(realm): Path<String>, headers: HeaderMap, Extension(ip): Extension<ClientIp>, Form(f): Form<TokenForm>) -> Response {
+    match token_inner(&st, &realm, &headers, f, &ip.0).await {
         Ok(v) => json_nostore(StatusCode::OK, v),
         Err(e) => e.into_response(),
     }
 }
 
-async fn token_inner(st: &Shared, realm: &str, h: &HeaderMap, f: TokenForm) -> R<Value> {
+async fn token_inner(st: &Shared, realm: &str, h: &HeaderMap, f: TokenForm, ip: &str) -> R<Value> {
     let rl = realm_of(st, realm)?;
-    let client = authenticate_client(st, realm, h, &f).await?;
+    let client = authenticate_client(st, realm, h, &f, ip).await?;
     match f.grant_type.as_deref() {
         Some("authorization_code") => {
             let code = f.code.as_deref().ok_or_else(|| OAuthErr::bad("invalid_request", "code is required"))?;
@@ -290,9 +318,9 @@ fn bearer(h: &HeaderMap) -> Option<&str> {
     h.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
 }
 
-fn verified(st: &Shared, realm: &str, tok: &str) -> R<AccessClaims> {
-    let key = keys::load_or_create(st.store.as_ref(), realm).map_err(ierr)?;
-    let c: AccessClaims = key.verify(tok, &st.issuer(realm)).map_err(|_| OAuthErr::bearer("invalid or expired token"))?;
+fn verified(st: &Shared, rl: &Realm, tok: &str) -> R<AccessClaims> {
+    let key = keys::load(st, rl).map_err(ierr)?;
+    let c: AccessClaims = key.verify(tok, &st.issuer(&rl.name)).map_err(|_| OAuthErr::bearer("invalid or expired token"))?;
     if c.typ != "access" {
         return Err(OAuthErr::bearer("not an access token"));
     }
@@ -301,9 +329,9 @@ fn verified(st: &Shared, realm: &str, tok: &str) -> R<AccessClaims> {
 
 pub async fn userinfo(State(st): State<Shared>, Path(realm): Path<String>, headers: HeaderMap) -> Response {
     let run = || -> R<Value> {
-        realm_of(&st, &realm)?;
+        let rl = realm_of(&st, &realm)?;
         let tok = bearer(&headers).ok_or_else(|| OAuthErr::bearer("missing bearer token"))?;
-        let c = verified(&st, &realm, tok)?;
+        let c = verified(&st, &rl, tok)?;
         let u = st
             .store
             .get_user_by_id(&realm, &c.sub)
@@ -324,15 +352,15 @@ pub async fn userinfo(State(st): State<Shared>, Path(realm): Path<String>, heade
     }
 }
 
-pub async fn introspect(State(st): State<Shared>, Path(realm): Path<String>, headers: HeaderMap, Form(f): Form<TokenForm>) -> Response {
+pub async fn introspect(State(st): State<Shared>, Path(realm): Path<String>, headers: HeaderMap, Extension(ip): Extension<ClientIp>, Form(f): Form<TokenForm>) -> Response {
     let run = async {
-        realm_of(&st, &realm)?;
-        let client = authenticate_client(&st, &realm, &headers, &f).await?;
+        let rl = realm_of(&st, &realm)?;
+        let client = authenticate_client(&st, &realm, &headers, &f, &ip.0).await?;
         if client.public {
             return Err(OAuthErr::client("introspection requires a confidential client"));
         }
         let Some(tok) = f.token.as_deref() else { return Ok(json!({"active": false})) };
-        let Ok(c) = verified(&st, &realm, tok) else { return Ok(json!({"active": false})) };
+        let Ok(c) = verified(&st, &rl, tok) else { return Ok(json!({"active": false})) };
         if c.sub != c.azp {
             let alive = st.store.get_user_by_id(&realm, &c.sub).map_err(ierr)?.map_or(false, |u| u.enabled);
             if !alive {
@@ -351,10 +379,10 @@ pub async fn introspect(State(st): State<Shared>, Path(realm): Path<String>, hea
     }
 }
 
-pub async fn revoke(State(st): State<Shared>, Path(realm): Path<String>, headers: HeaderMap, Form(f): Form<TokenForm>) -> Response {
+pub async fn revoke(State(st): State<Shared>, Path(realm): Path<String>, headers: HeaderMap, Extension(ip): Extension<ClientIp>, Form(f): Form<TokenForm>) -> Response {
     let run = async {
         realm_of(&st, &realm)?;
-        let client = authenticate_client(&st, &realm, &headers, &f).await?;
+        let client = authenticate_client(&st, &realm, &headers, &f, &ip.0).await?;
         if let Some(t) = f.token.as_deref() {
             st.store.delete_refresh(&crypto::sha256_b64(t), &realm, &client.client_id).map_err(ierr)?;
         }

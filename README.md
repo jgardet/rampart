@@ -1,20 +1,44 @@
 # Rampart
 
-A friendlier identity provider written in Rust: one self-contained binary, configuration as code with a
-plan/apply workflow, passkeys, an admin console that needs no JavaScript, and secure defaults.
+**One binary, one database file — an OpenID Connect provider small enough to hold in your head.**
+
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](LICENSE-MIT)
+[![Rust: stable](https://img.shields.io/badge/rust-stable-orange)](https://www.rust-lang.org)
+
+Rampart is an identity provider written in Rust. `cargo build --release` produces a single self-contained
+executable: OpenID Connect with mandatory PKCE, passkeys, social login, signing keys sealed at rest, realms
+described in YAML with a plan/apply workflow, and a server-rendered admin console that needs no JavaScript.
+
+<p align="center">
+  <img src="docs/login.png" alt="Sign-in page: password, passkey, Continue with Google and Microsoft" width="420">
+</p>
 
 > **Status: pre-1.0 and not security-reviewed.** It passes its own test suite (see [Verification](#verification))
 > but has had no external audit, no OpenID conformance run and no real-browser test. Do not put it in front of
-> real users before the items marked *Security* in the [backlog](#backlog-planned-not-implemented) are done
-> and someone independent has reviewed it.
+> real users before the items marked *Security* in the [backlog](BACKLOG.md) are done and someone independent
+> has reviewed it.
+
+## Highlights
+
+| | |
+|---|---|
+| **OIDC done right** | Auth-code + PKCE S256 mandatory, refresh rotation, reuse revokes the whole token family, discovery, JWKS, introspection, RP-initiated logout |
+| **Passwords + passkeys** | argon2id, username-first WebAuthn with required user verification, per-account and per-IP throttling before any hashing |
+| **Social login** | Google, Microsoft, any OIDC issuer — links are keyed by provider subject, unverified e-mails are never trusted, linking needs a password proof |
+| **Keys that stay sealed** | ES256 signing, scheduled rotation with a grace period, ChaCha20-Poly1305 encryption at rest under a master key |
+| **Config as code** | YAML realm specs; `rampart apply --dry-run` prints a `+ ~ =` plan before anything writes |
+| **Zero-JS admin** | Server-rendered console, CSRF-protected forms, audit log — no build step, no SPA |
+| **Single binary** | SQLite inside, OpenSSL vendored — nothing to deploy but one file |
+| **Keycloak escape hatch** | `rampart import-keycloak` converts realm exports, PBKDF2 password hashes included |
 
 ## Contents
 
 [What works today](#what-works-today) · [Quickstart](#quickstart) · [Migrating from Keycloak](#migrating-from-keycloak) ·
-[Admin console and API](#admin-console-and-api) · [Passkeys](#passkeys) · [Configuration](#configuration) ·
+[Admin console and API](#admin-console-and-api) · [Social login](#social-login-google-microsoft-any-oidc-issuer) ·
+[Passkeys](#passkeys) · [Signing keys](#signing-keys) · [Configuration](#configuration) ·
 [HTTP endpoints](#http-endpoints) · [Defaults and limits](#defaults-and-limits) · [Deployment notes](#deployment-notes) ·
 [Architecture](#architecture) · [Verification](#verification) · [Known limitations](#known-limitations) ·
-[Backlog](#backlog-planned-not-implemented)
+[Backlog](BACKLOG.md) · [License](#license)
 
 ## What works today
 
@@ -22,7 +46,10 @@ plan/apply workflow, passkeys, an admin console that needs no JavaScript, and se
 - Authorization code flow with **mandatory PKCE (S256)**; refresh token and client-credentials grants.
 - Discovery, JWKS, userinfo, token introspection, RFC 7009 revocation, RP-initiated logout.
 - `prompt=none` / `prompt=login`, SSO session cookie (8 h), silent re-authentication.
-- ES256 signed tokens, one key per realm, created on first use.
+- ES256 signed tokens. **Signing keys rotate** (automatically every 90 days, or on demand): the old key stays in the
+  JWKS until the tokens it signed have expired, so rotation never breaks a live session.
+- **Signing keys can be encrypted at rest** with a master key (ChaCha20-Poly1305); the server refuses to start if the
+  keys cannot be read.
 - Refresh tokens rotate; **replaying a used one revokes the whole token family**. Tokens issued under an SSO session
   die with it on logout; `offline_access` tokens do not.
 
@@ -30,12 +57,14 @@ plan/apply workflow, passkeys, an admin console that needs no JavaScript, and se
 - Passwords with argon2id; unknown users cost the same CPU as known ones.
 - Passkeys (WebAuthn), username-first, user verification required. Account page to add and remove them.
 - Login throttling per account and per IP, checked before any password hashing.
+- **Social login: Google and Microsoft** (plus any standards-compliant OIDC issuer). See [Social login](#social-login-google-microsoft-any-oidc-issuer).
+- Failed client-secret checks (`/token`, `/introspect`, `/revoke`) are throttled per client and source IP, and per source IP.
 
 **Administration**
 - Realms, clients and users described in YAML; `rampart apply [--dry-run]` prints a `+ ~ =` plan.
 - Admin console (`/admin/ui`): realms, clients, users, spec editor with preview, audit log.
 - User management: create, enable/disable, set password, sign out everywhere, **delete** (with confirmation page).
-- Client secret rotation (new secret shown once).
+- Client secret rotation (new secret shown once) and signing-key rotation.
 - REST API with bearer token, same spec format and the same plan.
 - Audit log of sign-ins, admin actions, passkey changes and token-reuse alarms (180 days).
 
@@ -93,6 +122,13 @@ users:
     email: alice@example.com
     password: plaintext          # OR password_hash (argon2 PHC or $kc-pbkdf2$...), not both
     enabled: true
+identity_providers:              # optional, see "Social login"
+  - alias: google
+    kind: google                 # google | microsoft | oidc
+    client_id: 1234.apps.googleusercontent.com
+    client_secret: "..."         # omit to keep the stored one; sealed with the master key when set
+    auto_create: true            # create a local account on first sign-in when nothing matches
+    allowed_domains: [example.com]   # google: Workspace domain (hd); oidc: verified e-mail domain
 ```
 
 Validation reports **all** problems at once and rejects unknown keys (typos). Redirect URIs must be exact,
@@ -130,10 +166,14 @@ grants do not exist. Test each application against it.
 The console is server-rendered HTML: no JavaScript, no build step. Every action is a plain form POST protected
 by an HttpOnly `SameSite=Strict` session cookie **and** a per-session CSRF token. Sign-in is rate limited.
 
+<p align="center">
+  <img src="docs/admin.png" alt="Admin console: realm page with clients, users and signing keys" width="720">
+</p>
+
 | Page | Purpose |
 |---|---|
 | `/admin/ui` | Realms, create a realm |
-| `/admin/ui/realms/{realm}` | Clients (rotate secret), users (enable/disable, password, sign out everywhere, delete), add user |
+| `/admin/ui/realms/{realm}` | Clients (rotate secret), users (enable/disable, password, sign out everywhere, delete), add user, signing keys (status, rotate) |
 | `/admin/ui/realms/{realm}/spec` | The realm as YAML; **Preview changes** shows the plan without writing, **Apply** writes |
 | `/admin/ui/realms/{realm}/audit`, `/admin/ui/audit` | Audit log (per realm / all, including admin sign-ins) |
 
@@ -147,10 +187,67 @@ curl -X PUT   -H "Authorization: Bearer $T" --data-binary @realm.yaml "$H/admin/
 curl -X PUT   -H "Authorization: Bearer $T" --data-binary @realm.yaml "$H/admin/realms/demo"               # apply
 curl          -H "Authorization: Bearer $T" "$H/admin/realms/demo/users"      # also /clients, /audit, and GET /admin/realms/demo
 curl -X DELETE -H "Authorization: Bearer $T" "$H/admin/realms/demo/users/{id}"  # 204, or 404
+curl -X POST  -H "Authorization: Bearer $T" "$H/admin/realms/demo/keys/rotate"  # new signing key; GET .../keys lists them (no key material)
 ```
 
 There is **one shared admin token** for now; audit entries from the console and API are attributed to `admin` /
 `admin-api`, not to a person.
+
+## Social login (Google, Microsoft, any OIDC issuer)
+
+Rampart acts as an OpenID Connect **client** of the provider, then signs the person in locally and continues the
+original authorization request, so your applications still only talk to Rampart. Providers are declared in the
+spec (`identity_providers`) and shown on the login page as **Continue with Google** buttons.
+
+**Setting one up**
+
+1. Open the realm in the admin console: the *Social login* table shows the **redirect URI to register** at the
+   provider, of the form `https://id.example.com/realms/{realm}/broker/{alias}/callback`
+   (it uses `--issuer-base`, so set that to your public URL first).
+2. *Google:* create an OAuth client of type "Web application" in the Google Cloud console and add that redirect URI.
+   *Microsoft:* register an application in the Entra admin center, add the redirect URI as type "Web" and create a
+   client secret. (Menu names change; the redirect URI and the client id/secret are what matter.)
+3. Add the provider to the spec and apply it (console *Spec* tab, `rampart apply`, or the API):
+
+```yaml
+identity_providers:
+  - alias: google
+    kind: google
+    client_id: 1234.apps.googleusercontent.com
+    client_secret: "..."
+    auto_create: true
+  - alias: microsoft
+    kind: microsoft
+    tenant: organizations        # common (default) | organizations | consumers | <tenant GUID>
+    client_id: 00000000-0000-0000-0000-000000000000
+    client_secret: "..."
+  - alias: corp                  # any OIDC issuer with discovery
+    kind: oidc
+    issuer: https://idp.example.com
+    client_id: rampart
+    client_secret: "..."
+    allowed_domains: [example.com]
+```
+
+**Rules Rampart enforces**
+
+- Every upstream request uses `state`, `nonce` and PKCE (S256). The state is single use and bound to the browser by a
+  cookie; any failed attempt consumes it.
+- The `id_token` must verify (RS256 or ES256 only; `none` and HMAC are refused): signature against the provider's JWKS,
+  issuer, audience, expiry, `nbf`, nonce. Discovery must name the expected issuer.
+- **An external account is identified by the provider's stable id, never by e-mail:** Google and generic OIDC use `sub`;
+  Microsoft uses **`tid` + `oid`** (its `sub` differs per application).
+- **Linking to an existing local account** happens only when the provider vouches for the e-mail (`email_verified`) and
+  exactly one local account has it, and only after the person enters that account's password once. Microsoft e-mail
+  addresses are never trusted (they are mutable and unverified: the "nOAuth" attack), so a Microsoft sign-in never links
+  by e-mail and an account it creates gets no e-mail address.
+- With `auto_create: false` (the default), an identity with no link and no matching account is refused.
+- `allowed_domains` for Google checks the `hd` (Workspace domain) claim, since a consumer Google account can carry
+  any domain; for generic OIDC it needs a verified e-mail in that domain. It is not available for Microsoft: restrict
+  with a tenant id instead (for `tenant: <GUID>` a token from any other tenant is refused).
+- Provider secrets are sealed with the master key at rest, like signing keys. Only `https` URLs (or `http` to localhost)
+  are ever contacted or redirected to.
+- Sign-ins, links, account creations and refusals are in the audit log. Admins can unlink an identity from the user list.
 
 ## Passkeys
 
@@ -165,6 +262,23 @@ There is **one shared admin token** for now; audit entries from the console and 
 - The browser script (`/realms/{realm}/static/passkey.js`) is served from our own origin; pages carry
   `script-src 'self'` and no inline scripts.
 
+## Signing keys
+
+- Each realm signs with one active ES256 (P-256) key. A key is created the first time the realm needs one.
+- **Rotation** (scheduled after `--key-rotation-days`, or from the console, the API, or `rampart rotate-keys`) starts a new
+  key and retires the old one. A retired key keeps verifying and stays in the JWKS for the realm's access-token lifetime
+  plus five minutes, then disappears (and is deleted from the database after 90 days). Tokens are matched to their key by `kid`.
+- **Encryption at rest:** with `RAMPART_MASTER_KEY` set, every private key is stored as `enc:v1:...`
+  (ChaCha20-Poly1305, fresh nonce, the realm name as associated data so a ciphertext cannot be moved to another realm).
+  Plaintext keys from earlier versions are sealed at the next start. Without a master key the server starts but warns.
+- Startup checks every stored key: a wrong or missing master key stops the server with an explicit message instead of
+  failing later at the first login.
+- **Keep the master key apart from the database backup.** It protects a stolen database file or backup; it does not protect
+  against someone who controls the running server (the key is in its environment and memory). If the master key is lost the
+  encrypted keys are unrecoverable: the realms need new keys and every issued token stops verifying.
+- Databases from earlier versions are migrated on open (the old single key becomes the active key; its age is unknown, so the
+  rotation clock starts at the upgrade).
+
 ## Configuration
 
 | Flag | Environment | Default | Meaning |
@@ -175,14 +289,18 @@ There is **one shared admin token** for now; audit entries from the console and 
 | `--admin-token` | `RAMPART_ADMIN_TOKEN` | generated, printed once | Admin console and API secret |
 | `--apply FILE` (repeatable) | | | Apply realm file(s) at startup |
 | `--trust-proxy` | `RAMPART_TRUST_PROXY` | off | Take the client IP from the right-most `X-Forwarded-For` entry |
+| `--master-key` | `RAMPART_MASTER_KEY` | none | Base64, 32 bytes. Seals signing keys at rest. Create one with `rampart generate-master-key` |
+| `--key-rotation-days` | `RAMPART_KEY_ROTATION_DAYS` | `90` | Rotate a realm's signing key when it is this old (`0` = never) |
 
-Other commands: `rampart apply FILE [--db] [--dry-run]`, `rampart import-keycloak FILES... [--realm-name N] [-o FILE]`.
+Other commands: `rampart apply FILE [--db] [--dry-run]`, `rampart import-keycloak FILES... [--realm-name N] [-o FILE]`,
+`rampart generate-master-key`, `rampart rotate-keys [--realm R] [--db FILE]` (works while the server runs).
 Logging uses `RUST_LOG` (default `info`).
 
 ## HTTP endpoints
 
 Under `/realms/{realm}/protocol/openid-connect/`: `auth` (GET, POST), `token`, `userinfo`, `certs`,
 `token/introspect`, `revoke`, `logout`, `passkey/start`, `passkey/finish`.
+Social login: `/realms/{realm}/broker/{alias}/login`, `.../callback`, `.../link`.
 Also `/realms/{realm}/.well-known/openid-configuration`, `/realms/{realm}/account` (+ `account/passkeys/...`),
 `/realms/{realm}/static/passkey.js`, `/admin/...`, `/admin/ui/...`, `/healthz`.
 
@@ -195,9 +313,14 @@ Also `/realms/{realm}/.well-known/openid-configuration`, `/realms/{realm}/accoun
 | Refresh token | 30 days (per realm), rotated on every use |
 | SSO session | 8 h fixed |
 | Login throttle | 8 failures per account, 40 per IP, per 15 min |
+| Client-secret throttle | 10 failures per (client, IP) and 40 per IP, per 15 min; a success resets the client counter |
+| Signing key rotation | every 90 days (configurable); retired key published for access-token TTL + 5 min, deleted after 90 days |
 | Admin console session / sign-in throttle | 1 h / 10 failures per IP per 15 min |
 | WebAuthn challenge | 5 min, single use |
 | Passkeys per user | 10 |
+| Social sign-in in flight (state / link ticket) | 10 min, single use |
+| Client-secret failures (token, introspect, revoke) | 10 per client and IP, 40 per IP, per 15 min |
+| Discovery and provider key caches | 1 h (keys refetched at most every 5 min when an unknown key id appears) |
 | Audit retention | 180 days (entries include client IPs: mind your data-protection obligations) |
 | Users shown per realm in the console | 200 |
 
@@ -206,8 +329,10 @@ Also `/realms/{realm}/.well-known/openid-configuration`, `/realms/{realm}/accoun
 - **Run it behind a TLS-terminating reverse proxy** and set `--issuer-base https://id.example.com`. Cookies get the
   `Secure` flag only when the issuer URL is `https`.
 - Use `--trust-proxy` only when a proxy you control sets `X-Forwarded-For`; otherwise anyone can pick their own IP
-  and dodge the per-IP throttle. Without it, behind a proxy, every client shares the proxy's IP.
-- Back up the SQLite file with `sqlite3 rampart.db ".backup out.db"` (it holds users, hashes, **signing keys** and the audit log).
+  and dodge the per-IP throttle. Without it, behind a proxy, **every client shares the proxy's IP, so one source of failed
+  logins or bad client secrets can exhaust the shared budget (40 per 15 minutes) and lock everyone out of login and `/token`.**
+  Behind a proxy, set `--trust-proxy` and make sure the proxy overwrites `X-Forwarded-For`.
+- Back up the SQLite file with `sqlite3 rampart.db ".backup out.db"` (it holds users, hashes, signing keys and the audit log). Store the master key separately.
 - Single instance only for now: login throttling, passkey challenges and console sessions live in memory.
   A restart signs admin users out and resets throttles; SSO sessions and tokens survive (they are in the database).
 - Behind a proxy, WebAuthn requires the browser-visible origin to equal `--issuer-base`.
@@ -219,7 +344,7 @@ Also `/realms/{realm}/.well-known/openid-configuration`, `/realms/{realm}/accoun
 | `core` | Domain model, `Store` trait, crypto, spec validation and plan/apply, Keycloak importer, audit helper, rate limiter |
 | `store` | SQLite implementation (`rusqlite`, bundled); additive schema migration |
 | `web` | Server-rendered pages and the passkey script |
-| `oidc` | Protocol endpoints, SSO sessions, passkeys (`webauthn-rs`) |
+| `oidc` | Protocol endpoints, SSO sessions, passkeys (`webauthn-rs`), social login (upstream OIDC client, `reqwest`) |
 | `admin` | REST API and console |
 | `cli` | The `rampart` binary |
 
@@ -227,24 +352,28 @@ The `Store` trait is synchronous and backend-agnostic; a Postgres backend would 
 
 ## Verification
 
-`cargo test --workspace`: 30 tests, all passing at the time of writing.
+`cargo test --workspace`: 59 tests, all passing at the time of writing.
 
 - Core: PBKDF2 variants checked against vectors produced independently with Python's `hashlib`, PKCE RFC 7636 vector, spec validation, Keycloak importer.
 - OIDC end to end, against the real router: full code + PKCE flow with JWKS-verified ID token, code replay, wrong verifier, refresh rotation and family revocation, logout semantics, SSO and `prompt`, throttling, Keycloak hash upgrade.
 - Passkeys end to end with `webauthn-authenticator-rs`' software token: register, login, replay, forged client data, enumeration, cross-user deletion. **The software token simulates user verification** (it has no biometric); the server still requires the flag.
-- Admin: sign-in gate, CSRF, user actions and their effect on sessions and tokens, spec preview vs apply, secret rotation checked against the live token endpoint, audit, deletion.
-- The running binary was exercised over HTTP (apply, serve, admin console, deletion, static assets), and `ldd` shows no `libssl`/`libcrypto`.
+- Admin: sign-in gate, CSRF, user actions and their effect on sessions and tokens, spec preview vs apply, secret rotation checked against the live token endpoint, audit, deletion, signing-key rotation from console and API.
+- Keys: rotation keeps old tokens valid until the grace period ends and rejects them afterwards; scheduled rotation only touches old keys; sealing, wrong-key, missing-key and tampering cases; sealing existing plaintext keys without changing them; migration from the old single-key table.
+- Client authentication: lockout after repeated bad secrets (right secret refused while locked, other clients unaffected), counter reset on success, per-IP budget for unknown clients.
+- Social login against a mock provider that checks the client secret, redirect URI and PKCE and can issue forged tokens: Google, Microsoft (tid+oid, unverified e-mail, tenant restriction) and generic OIDC; state binding and replay; forged audience, issuer, expiry, nonce, signature, HS256 and `alg: none`; linking only after password proof; domain restrictions; sealed provider secrets; admin console planning, validation, unlinking and cascade on user deletion.
+- The running binary was exercised over HTTP (apply, serve, admin console, deletion, static assets), and `ldd` shows no `libssl`/`libcrypto`. Key handling was also run on the real binary: plaintext start with warning, sealing at startup, rotation while serving, and the refusals for a wrong, missing and malformed master key.
 
-**Not verified:** real browsers (the passkey script has never run in one), hardware security keys, the OpenID
+**Not verified:** real Google or Microsoft sign-ins (see Social login specifics), real browsers (the passkey script has never run in one), hardware security keys, the OpenID
 conformance suite, behaviour under load, and anything on non-Linux platforms.
 
 ## Known limitations
 
-- **One signing key per realm, never rotated**, stored as plain PEM in the database.
-- Client authentication failures at `/token`, `/introspect` and `/revoke` are not throttled.
+- Signing keys are read from the database (and decrypted, when sealed) on each token operation: fine for moderate load, not cached yet.
+- A master key cannot be rotated yet (no re-sealing command), and sealing is not backed by a KMS or HSM.
 - One shared admin token; no per-admin identity or roles.
 - In-memory throttle, WebAuthn challenges and console sessions: per instance, lost on restart.
-- A known username can be locked for 15 minutes by an attacker (the per-IP limit bounds spraying).
+- Throttling can be turned against you: a known username can be locked for 15 minutes, and behind a proxy without `--trust-proxy` one address can exhaust the shared budget (see Deployment notes).
+- Every failed login and failed client authentication is written to the audit log, so an attack grows it until the 180-day purge.
 - `apply` never deletes; there is no realm or client deletion. User deletion exists (console and API).
 - Tokens carry no roles, groups or custom claims.
 - No email of any kind (no verification, no password reset), no self-service password change.
@@ -253,50 +382,28 @@ conformance suite, behaviour under load, and anything on non-Linux platforms.
 - Access tokens already issued stay valid until they expire (userinfo and introspection do check that the user still exists and is enabled).
 - Schema migrations are ad hoc `ALTER TABLE`s, not a migration framework.
 
-## Backlog (planned, not implemented)
+### Social login specifics
 
-Nothing below exists yet. Items are grouped, roughly in the order they should be tackled.
+- **Never run against the real Google or Microsoft.** The sandbox it was built in cannot reach them. It is tested against a
+  mock provider that checks the client secret, redirect URI and PKCE and that issues forged tokens; the real HTTP client
+  was only seen failing gracefully when the provider is unreachable. Expect to debug the first real sign-in
+  (redirect URI mismatches are the usual cause).
+- Linking works from the sign-in page only: there is no "link another account" button on the account page yet.
+- Accounts with no password (created by social login, or imported without one) cannot confirm a link; an admin must link them.
+- Pending social sign-ins are kept in memory (per instance, lost on restart).
+- Google and Microsoft are not asked for offline access; Rampart does not store provider tokens or call provider APIs.
+- Sign-out is local: it does not sign the person out of Google or Microsoft.
+- Keycloak `identityProviders` and `federatedIdentities` are still not imported.
 
-### Security (before any production use)
-1. **Signing-key rotation** with old keys kept in the JWKS until their tokens expire (today: one key, never rotated).
-2. **Encrypt signing keys at rest** (master key from environment or a KMS).
-3. **Throttle client authentication** failures on `/token`, `/introspect` and `/revoke`.
-4. **TOTP** with recovery codes; policy to require a second factor for password logins.
-5. **Shared state for multiple instances**: move throttle counters, WebAuthn challenges and console sessions into the database.
-6. CSRF protection on the login forms; configurable password policy and breached-password check.
-7. Independent security review, threat model document, fuzzing of the spec parser and importer.
+## Backlog
 
-### Identity and protocol
-8. **Roles, groups and token claims/mappers** (`realm_access`, custom claims). Needed by most Keycloak migrations.
-9. Passkey conditional UI (autofill) and usernameless login when the library supports it reliably; passkey rename; passkey-only accounts.
-10. Scopes and a consent screen; per-client token lifetimes; client and realm enable/disable flags.
-11. Email: address verification, password reset, invitations (needs SMTP). Self-service password and profile changes.
-12. Device authorization flow, back-channel logout, dynamic client registration, token exchange.
-13. Optional RS256 signing for legacy clients.
-14. Identity brokering (social and upstream OIDC), LDAP/Active Directory federation, SAML.
-15. User attributes and custom profile fields.
-
-### Administration and operations
-16. `apply --prune` and explicit deletion of clients and realms; bulk user import/export; search and pagination for users in the console.
-17. **Multiple admins with roles**, optionally signing into the console through Rampart itself; audit entries attributed to a person.
-18. Audit export (syslog, webhook) and configurable retention.
-19. Prometheus metrics and OpenTelemetry tracing.
-20. **Postgres backend**, a real migration framework, a backup/restore command.
-21. Config file (instead of flags only), Docker image, systemd unit, Helm chart.
-22. Importer extensions: roles and groups, OTP credentials, argon2 hashes, non-default password padding, client scopes and mappers.
-23. Per-realm theming (CSS variables already exist), page translations.
-24. WASM plugin interface as the alternative to Keycloak's Java SPIs.
-
-### Quality
-25. Run the OpenID conformance suite and fix what it finds.
-26. Browser end-to-end tests of the passkey flow (for example Playwright with a virtual authenticator).
-27. CI pipeline, load and soak tests, release builds for more platforms.
+Planned work lives in [BACKLOG.md](BACKLOG.md) — grouped by theme, roughly in the order it should be tackled.
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
-[MIT license](LICENSE-MIT) at your option.
+Licensed under either of
 
-Unless you explicitly state otherwise, any contribution intentionally submitted
-for inclusion in Rampart by you, as defined in the Apache-2.0 license, shall be
-dual licensed as above, without any additional terms or conditions.
+- Apache License, Version 2.0 — [LICENSE-APACHE](LICENSE-APACHE)
+- MIT license — [LICENSE-MIT](LICENSE-MIT)
+
+at your option.

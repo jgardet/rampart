@@ -1,5 +1,6 @@
 //! Declarative realm specs and the plan/apply engine shared by the CLI and the admin API.
 use crate::crypto::{hash_password, random_token, verify_password};
+use crate::keyring::{self, MasterKey};
 use crate::model::*;
 use crate::store::{Store, StoreError};
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,33 @@ pub struct RealmSpec {
     pub clients: Vec<ClientSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub users: Vec<UserSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identity_providers: Vec<IdpSpec>,
+}
+
+/// An upstream identity provider users can sign in with.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdpSpec {
+    pub alias: String,
+    /// `google`, `microsoft` or `oidc`.
+    pub kind: String,
+    pub client_id: String,
+    /// Omit to keep the stored secret. Sealed with the master key when one is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    /// `oidc` only: the issuer URL (discovery is read from `<issuer>/.well-known/openid-configuration`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// `microsoft` only: `common` (default), `organizations`, `consumers` or a tenant id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    /// Only accounts from these domains may sign in (Google: the Workspace domain `hd`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_domains: Vec<String>,
+    /// Create a local account on first sign-in when no existing account matches.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_create: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -139,6 +167,7 @@ impl RealmSpec {
             refresh_token_ttl_secs: d_refresh(),
             clients: vec![],
             users: vec![],
+            identity_providers: vec![],
         }
     }
 
@@ -206,12 +235,66 @@ impl RealmSpec {
                 p.push(format!("user '{}': set either password or password_hash, not both", u.username));
             }
         }
+        let mut seen = std::collections::HashSet::new();
+        for i in &self.identity_providers {
+            let a = &i.alias;
+            if a.is_empty() || a.len() > 32 || !a.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_') {
+                p.push(format!("identity provider '{a}': alias must be 1-32 chars of a-z, 0-9, '-' or '_'"));
+            }
+            if !seen.insert(a.clone()) {
+                p.push(format!("identity provider '{a}' is defined twice"));
+            }
+            if i.client_id.trim().is_empty() {
+                p.push(format!("identity provider '{a}': client_id is required"));
+            }
+            if i.client_secret.as_deref() == Some("") {
+                p.push(format!("identity provider '{a}': client_secret must not be empty (omit it to keep the stored one)"));
+            }
+            match i.kind.as_str() {
+                "google" => {
+                    if i.issuer.is_some() || i.tenant.is_some() {
+                        p.push(format!("identity provider '{a}': google takes no issuer or tenant"));
+                    }
+                }
+                "microsoft" => {
+                    if i.issuer.is_some() {
+                        p.push(format!("identity provider '{a}': microsoft takes a tenant, not an issuer"));
+                    }
+                    if !i.allowed_domains.is_empty() {
+                        p.push(format!("identity provider '{a}': allowed_domains is not supported for microsoft (e-mail is not verified there); restrict with a tenant id"));
+                    }
+                    if let Some(t) = &i.tenant {
+                        if !valid_ms_tenant(t) {
+                            p.push(format!("identity provider '{a}': tenant must be common, organizations, consumers or a tenant GUID"));
+                        }
+                    }
+                }
+                "oidc" => match i.issuer.as_deref().map(url::Url::parse) {
+                    Some(Ok(u)) if u.scheme() == "https" && u.query().is_none() && u.fragment().is_none() => {}
+                    _ => p.push(format!("identity provider '{a}': oidc needs an https issuer URL without query or fragment")),
+                },
+                other => p.push(format!("identity provider '{a}': kind '{other}' is not supported (use google, microsoft or oidc)")),
+            }
+            if i.kind != "microsoft" && i.tenant.is_some() && i.kind != "google" {
+                p.push(format!("identity provider '{a}': tenant is only for microsoft"));
+            }
+            for d in &i.allowed_domains {
+                let ok = d.contains('.') && !d.starts_with('.') && !d.ends_with('.') && d.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'.');
+                if !ok {
+                    p.push(format!("identity provider '{a}': allowed domain '{d}' must be a lowercase domain like example.com"));
+                }
+            }
+        }
         if p.is_empty() {
             Ok(())
         } else {
             Err(SpecError::Invalid(p))
         }
     }
+}
+
+fn valid_ms_tenant(t: &str) -> bool {
+    matches!(t, "common" | "organizations" | "consumers") || (t.len() == 36 && t.bytes().enumerate().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() }))
 }
 
 /// Current state of a realm as a spec. Secrets and password hashes are left out on purpose: omitting
@@ -233,6 +316,20 @@ pub fn export(store: &dyn Store, realm: &str) -> Result<Option<RealmSpec>, Store
             .into_iter()
             .map(|u| UserSpec { username: u.username, email: u.email, password: None, password_hash: None, enabled: u.enabled })
             .collect(),
+        identity_providers: store
+            .list_idps(realm)?
+            .into_iter()
+            .map(|p| IdpSpec {
+                alias: p.alias,
+                kind: p.kind,
+                client_id: p.client_id,
+                client_secret: None,
+                issuer: p.issuer,
+                tenant: p.tenant,
+                allowed_domains: p.allowed_domains,
+                auto_create: p.auto_create,
+            })
+            .collect(),
     }))
 }
 
@@ -249,6 +346,11 @@ fn change(action: Action, resource: String, fields: Vec<&str>) -> Change {
 /// Computes what would change and (unless `dry_run`) writes it. Additive: resources missing from
 /// the spec are left alone.
 pub fn apply(store: &dyn Store, spec: &RealmSpec, dry_run: bool) -> Result<Vec<Change>, SpecError> {
+    apply_with(store, spec, dry_run, None)
+}
+
+/// Like [`apply`], sealing identity-provider secrets with `master` when given.
+pub fn apply_with(store: &dyn Store, spec: &RealmSpec, dry_run: bool, master: Option<&MasterKey>) -> Result<Vec<Change>, SpecError> {
     spec.validate()?;
     let mut out = Vec::new();
     let mut problems = Vec::new();
@@ -380,6 +482,80 @@ pub fn apply(store: &dyn Store, spec: &RealmSpec, dry_run: bool) -> Result<Vec<C
         }
     }
 
+    // identity providers
+    let mut idps_to_write = Vec::new();
+    for p in &spec.identity_providers {
+        let existing = store.get_idp(&spec.realm, &p.alias)?;
+        let aad = keyring::idp_aad(&spec.realm, &p.alias);
+        let stored_secret = match (&p.client_secret, &existing) {
+            (Some(s), Some(e)) if keyring::open(master, &aad, &e.client_secret).map_or(false, |cur| &cur == s) => e.client_secret.clone(),
+            // a sealed secret cannot be compared without the key; refuse rather than silently unseal it
+            (Some(_), Some(e)) if master.is_none() && keyring::is_sealed(&e.client_secret) => {
+                problems.push(format!(
+                    "identity provider '{}': stored client_secret is sealed; pass RAMPART_MASTER_KEY to change or confirm it",
+                    p.alias
+                ));
+                continue;
+            }
+            (Some(s), _) => match master {
+                Some(m) => keyring::seal(m, &aad, s),
+                None => s.clone(),
+            },
+            (None, Some(e)) => e.client_secret.clone(),
+            (None, None) => {
+                problems.push(format!("identity provider '{}': client_secret is required", p.alias));
+                continue;
+            }
+        };
+        let mut domains = p.allowed_domains.clone();
+        domains.sort();
+        let want = IdentityProvider {
+            realm: spec.realm.clone(),
+            alias: p.alias.clone(),
+            kind: p.kind.clone(),
+            client_id: p.client_id.clone(),
+            client_secret: stored_secret,
+            issuer: p.issuer.clone(),
+            tenant: if p.kind == "microsoft" { Some(p.tenant.clone().unwrap_or_else(|| "common".into())) } else { None },
+            allowed_domains: domains,
+            auto_create: p.auto_create,
+        };
+        let res = format!("identity_provider {}", p.alias);
+        match &existing {
+            None => out.push(change(Action::Create, res, vec![])),
+            Some(e) => {
+                let mut f = vec![];
+                if e.kind != want.kind {
+                    f.push("kind");
+                }
+                if e.client_id != want.client_id {
+                    f.push("client_id");
+                }
+                if e.client_secret != want.client_secret {
+                    f.push("client_secret");
+                }
+                if e.issuer != want.issuer {
+                    f.push("issuer");
+                }
+                if e.tenant != want.tenant {
+                    f.push("tenant");
+                }
+                let mut ed = e.allowed_domains.clone();
+                ed.sort();
+                if ed != want.allowed_domains {
+                    f.push("allowed_domains");
+                }
+                if e.auto_create != want.auto_create {
+                    f.push("auto_create");
+                }
+                out.push(change(if f.is_empty() { Action::Unchanged } else { Action::Update }, res, f));
+            }
+        }
+        if out.last().unwrap().action != Action::Unchanged {
+            idps_to_write.push(want);
+        }
+    }
+
     if !problems.is_empty() {
         return Err(SpecError::Invalid(problems));
     }
@@ -392,6 +568,9 @@ pub fn apply(store: &dyn Store, spec: &RealmSpec, dry_run: bool) -> Result<Vec<C
         }
         for u in &users_to_write {
             store.upsert_user(u)?;
+        }
+        for p in &idps_to_write {
+            store.upsert_idp(p)?;
         }
     }
     Ok(out)

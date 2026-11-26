@@ -207,6 +207,7 @@ pub fn from_keycloak(docs: &[Value], realm_override: Option<&str>) -> Result<Imp
         refresh_token_ttl_secs: refresh,
         clients,
         users,
+        identity_providers: vec![],
     };
     Ok(Import { spec, warnings: w })
 }

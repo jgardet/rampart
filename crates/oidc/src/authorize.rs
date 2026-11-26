@@ -233,7 +233,8 @@ pub async fn show(State(st): State<Shared>, Path(realm): Path<String>, headers: 
         return redirect_with(&v.redirect_uri, &st.issuer(&realm), v.state.as_deref(), &[("error", "login_required")]);
     }
     let h = hidden(&p);
-    html(StatusCode::OK, login_page(&LoginView { realm_name: &rl.display_name, realm_slug: Some(&rl.name), error: None, username: "", hidden: &h }))
+    let social = social_links(&st, &realm, &p);
+    html(StatusCode::OK, login_page(&LoginView { realm_name: &rl.display_name, realm_slug: Some(&rl.name), error: None, username: "", hidden: &h, social: &social }))
 }
 
 pub(crate) async fn verify_pw(password: String, hash: Option<String>) -> bool {
@@ -242,9 +243,30 @@ pub(crate) async fn verify_pw(password: String, hash: Option<String>) -> bool {
         .unwrap_or(false)
 }
 
-fn login_error(rl: &Realm, p: &AuthParams, username: &str, status: StatusCode, msg: &str) -> Response {
+/// "Continue with ..." buttons for the realm's identity providers, carrying the authorization request along.
+fn social_links(st: &Shared, realm: &str, p: &AuthParams) -> Vec<(String, String)> {
+    let Ok(idps) = st.store.list_idps(realm) else { return vec![] };
+    let mut q = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in hidden(p) {
+        q.append_pair(k, &v);
+    }
+    let q = q.finish();
+    idps.into_iter()
+        .map(|i| {
+            let label = match i.kind.as_str() {
+                "google" => "Continue with Google".to_string(),
+                "microsoft" => "Continue with Microsoft".to_string(),
+                _ => format!("Continue with {}", i.alias),
+            };
+            (label, format!("/realms/{realm}/broker/{}/login?{q}", i.alias))
+        })
+        .collect()
+}
+
+fn login_error(st: &Shared, rl: &Realm, p: &AuthParams, username: &str, status: StatusCode, msg: &str) -> Response {
     let h = hidden(p);
-    html(status, login_page(&LoginView { realm_name: &rl.display_name, realm_slug: Some(&rl.name), error: Some(msg), username, hidden: &h }))
+    let social = social_links(st, &rl.name, p);
+    html(status, login_page(&LoginView { realm_name: &rl.display_name, realm_slug: Some(&rl.name), error: Some(msg), username, hidden: &h, social: &social }))
 }
 
 /// Replaces a foreign hash (e.g. imported from Keycloak) with argon2id after a successful login.
@@ -338,9 +360,9 @@ pub async fn submit(
             finish(&st, &realm, &v, &user.id, sess.auth_time, Some(cookie), &sess.token_hash)
         }
         Err(LoginFail::Internal(r)) => r,
-        Err(LoginFail::Invalid) => login_error(&rl, &f.p, &f.username, StatusCode::UNAUTHORIZED, "Invalid username or password."),
+        Err(LoginFail::Invalid) => login_error(&st, &rl, &f.p, &f.username, StatusCode::UNAUTHORIZED, "Invalid username or password."),
         Err(LoginFail::Throttled(secs)) => {
-            let mut r = login_error(&rl, &f.p, &f.username, StatusCode::TOO_MANY_REQUESTS, &throttle_message(secs));
+            let mut r = login_error(&st, &rl, &f.p, &f.username, StatusCode::TOO_MANY_REQUESTS, &throttle_message(secs));
             if let Ok(hv) = secs.to_string().parse() {
                 r.headers_mut().insert(header::RETRY_AFTER, hv);
             }

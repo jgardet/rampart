@@ -2,6 +2,7 @@
 pub mod audit;
 pub mod crypto;
 pub mod import_keycloak;
+pub mod keyring;
 pub mod limiter;
 pub mod model;
 pub mod spec;

@@ -8,11 +8,12 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, put},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use rampart_core::{
     audit, crypto,
+    keyring::{self, MasterKey},
     limiter::Limiter,
     spec::{self, Action, RealmSpec, SpecError},
     Store,
@@ -28,13 +29,27 @@ pub struct AdminState {
     trust_proxy: bool,
     sessions: Mutex<HashMap<String, ui::UiSession>>,
     limiter: Limiter,
+    master_key: Option<MasterKey>,
+    issuer_base: String,
 }
 
 impl AdminState {
     /// `secure_cookies`: set the `Secure` flag (true when served over https).
     /// `trust_proxy`: read the client IP from the right-most `X-Forwarded-For` entry.
     pub fn new(store: Arc<dyn Store>, token: String, secure_cookies: bool, trust_proxy: bool) -> Self {
-        Self { store, token, secure_cookies, trust_proxy, sessions: Mutex::new(HashMap::new()), limiter: Limiter::default() }
+        Self { store, token, secure_cookies, trust_proxy, sessions: Mutex::new(HashMap::new()), limiter: Limiter::default(), master_key: None, issuer_base: String::new() }
+    }
+
+    /// Public base URL, shown to admins as the redirect URI to register at identity providers.
+    pub fn with_issuer_base(mut self, base: String) -> Self {
+        self.issuer_base = base;
+        self
+    }
+
+    /// Needed to rotate keys when signing keys are sealed at rest.
+    pub fn with_master_key(mut self, key: Option<MasterKey>) -> Self {
+        self.master_key = key;
+        self
     }
 }
 
@@ -66,6 +81,8 @@ pub fn router(st: Shared) -> Router {
         .route("/admin/realms/:realm/users", get(list_users))
         .route("/admin/realms/:realm/users/:id", delete(delete_user_api))
         .route("/admin/realms/:realm/audit", get(list_audit))
+        .route("/admin/realms/:realm/keys", get(list_keys_api))
+        .route("/admin/realms/:realm/keys/rotate", post(rotate_key_api))
         .merge(ui::routes())
         .layer(middleware::from_fn_with_state(st.clone(), stamp_ip))
         .with_state(st)
@@ -113,9 +130,10 @@ async fn put_realm(
         return fail(StatusCode::BAD_REQUEST, format!("body realm '{}' does not match URL realm '{realm}'", spec.realm));
     }
     let store = st.store.clone();
+    let master = st.master_key.clone();
     let dry = q.dry_run;
     // hashing is CPU heavy: keep it off the async workers
-    match tokio::task::spawn_blocking(move || spec::apply(store.as_ref(), &spec, dry)).await {
+    match tokio::task::spawn_blocking(move || spec::apply_with(store.as_ref(), &spec, dry, master.as_ref())).await {
         Ok(Ok(changes)) => {
             if !dry {
                 let n = |a: Action| changes.iter().filter(|c| c.action == a).count();
@@ -201,6 +219,42 @@ async fn delete_user_api(State(st): State<Shared>, Path((realm, id)): Path<(Stri
             StatusCode::NO_CONTENT.into_response()
         }
         None => fail(StatusCode::NOT_FOUND, "user not found"),
+    }
+}
+
+async fn list_keys_api(State(st): State<Shared>, Path(realm): Path<String>, h: HeaderMap) -> Response {
+    match read(&st, &h, |s| s.list_keys(&realm)) {
+        Err(r) => r,
+        Ok(v) => Json(
+            v.into_iter()
+                .map(|k| json!({"id": k.id, "created_at": k.created_at, "retired_at": k.retired_at, "encrypted": keyring::is_sealed(&k.pem)}))
+                .collect::<Vec<Value>>(),
+        )
+        .into_response(),
+    }
+}
+
+async fn rotate_key_api(State(st): State<Shared>, Path(realm): Path<String>, h: HeaderMap) -> Response {
+    if !authorized(&st, &h) {
+        return deny();
+    }
+    match st.store.get_realm(&realm) {
+        Ok(Some(_)) => {}
+        Ok(None) => return fail(StatusCode::NOT_FOUND, "realm not found"),
+        Err(e) => {
+            tracing::error!("{e}");
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    }
+    match keyring::rotate(st.store.as_ref(), st.master_key.as_ref(), &realm, crypto::now()) {
+        Ok(()) => {
+            audit::log(st.store.as_ref(), Some(&realm), "admin-api", "key.rotate", "manual");
+            Json(json!({"rotated": true})).into_response()
+        }
+        Err(e) => {
+            tracing::error!("key rotation: {e}");
+            fail(StatusCode::INTERNAL_SERVER_ERROR, "key rotation failed")
+        }
     }
 }
 

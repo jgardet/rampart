@@ -396,3 +396,170 @@ async fn delete_user_via_api() {
     assert!(store.get_user_by_username("demo", "alice").unwrap().is_none());
     assert_eq!(send(&app, del(&alice.id, Some(TOKEN))).await.0, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn signing_keys_can_be_rotated_from_the_console_and_the_api() {
+    let (app, store) = setup();
+    let (cookie, csrf) = sign_in(&app).await;
+
+    // a first key appears when the realm first publishes its JWKS
+    let (s, _, _) = send(&app, get("/realms/demo/protocol/openid-connect/certs", None)).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, _, b) = send(&app, get("/admin/ui/realms/demo", Some(&cookie))).await;
+    assert!(b.contains("Signing keys") && b.contains("active (signs new tokens)") && b.contains("plaintext"));
+
+    let (s, _, _) = send(&app, post("/admin/ui/realms/demo/keys/rotate", &[("csrf", "wrong")], Some(&cookie))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(store.list_keys("demo").unwrap().len(), 1, "refused request rotates nothing");
+    let (_, h, _) = send(&app, post("/admin/ui/realms/demo/keys/rotate", &[("csrf", &csrf)], Some(&cookie))).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("ok=key-rotated"));
+    let (_, _, b) = send(&app, get("/admin/ui/realms/demo", Some(&cookie))).await;
+    assert!(b.contains("retired, still published until"));
+    let jwks = send(&app, get("/realms/demo/protocol/openid-connect/certs", None)).await.2;
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&jwks).unwrap()["keys"].as_array().unwrap().len(), 2);
+
+    // the API: auth required, unknown realm, rotate, list (no key material in the answer)
+    let api = |m: Method, path: &str, tok: Option<&str>| {
+        let mut b = Request::builder().method(m).uri(path);
+        if let Some(t) = tok {
+            b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        b.body(Body::empty()).unwrap()
+    };
+    assert_eq!(send(&app, api(Method::POST, "/admin/realms/demo/keys/rotate", None)).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&app, api(Method::POST, "/admin/realms/nope/keys/rotate", Some(TOKEN))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&app, api(Method::POST, "/admin/realms/demo/keys/rotate", Some(TOKEN))).await.0, StatusCode::OK);
+    let (s, _, b) = send(&app, api(Method::GET, "/admin/realms/demo/keys", Some(TOKEN))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!b.contains("PRIVATE") && !b.contains("pem"));
+    let list: serde_json::Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 3);
+    assert_eq!(list.as_array().unwrap().iter().filter(|k| k["retired_at"].is_null()).count(), 1);
+
+    let (_, _, b) = send(&app, get("/admin/ui/realms/demo/audit", Some(&cookie))).await;
+    assert!(b.contains("key.rotate"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// social login administration
+// ---------------------------------------------------------------------------------------------
+
+fn setup_social(master: &rampart_core::keyring::MasterKey) -> (Router, Arc<rampart_store::SqliteStore>) {
+    let store = Arc::new(rampart_store::SqliteStore::open(":memory:").unwrap());
+    apply(store.as_ref(), &RealmSpec::from_yaml(SPEC).unwrap(), false).unwrap();
+    let admin = rampart_admin::router(Arc::new(
+        AdminState::new(store.clone(), TOKEN.into(), false, false).with_master_key(Some(master.clone())).with_issuer_base("https://id.example.com/".into()),
+    ));
+    (admin, store)
+}
+
+fn link(store: &rampart_store::SqliteStore, user: &str, alias: &str, subject: &str) -> String {
+    let u = store.get_user_by_username("demo", user).unwrap().unwrap();
+    assert!(store
+        .link_identity(&rampart_core::model::FederatedIdentity {
+            realm: "demo".into(), alias: alias.into(), subject: subject.into(), user_id: u.id.clone(), email: None, created_at: 1, last_login: None,
+        })
+        .unwrap());
+    u.id
+}
+
+#[tokio::test]
+async fn identity_providers_are_planned_sealed_listed_and_unlinkable() {
+    let m = rampart_core::keyring::MasterKey::from_base64(&rampart_core::keyring::MasterKey::generate()).unwrap();
+    let (app, store) = setup_social(&m);
+    let (cookie, csrf) = sign_in(&app).await;
+
+    let (_, _, b) = send(&app, get("/admin/ui/realms/demo/spec", Some(&cookie))).await;
+    let yaml = between(&b, "aria-label=\"Realm spec\">", "</textarea>").replace("&quot;", "\"").replace("&#39;", "'");
+    let edited = format!("{yaml}\nidentity_providers:\n- alias: google\n  kind: google\n  client_id: g-client\n  client_secret: g-secret\n  auto_create: true\n");
+
+    // preview writes nothing
+    let (s, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "plan"), ("yaml", &edited)], Some(&cookie))).await;
+    assert!(s == StatusCode::OK && b.contains("+ identity_provider google"), "{b}");
+    assert!(store.get_idp("demo", "google").unwrap().is_none());
+
+    // apply seals the secret with the master key and never shows it again
+    let (_, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "apply"), ("yaml", &edited)], Some(&cookie))).await;
+    assert!(b.contains("Applied.") && !b.contains("g-secret"), "{b}");
+    let stored = store.get_idp("demo", "google").unwrap().unwrap();
+    assert!(stored.client_secret.starts_with("enc:v1:") && !stored.client_secret.contains("g-secret"));
+    assert_eq!(rampart_core::keyring::open(Some(&m), &rampart_core::keyring::idp_aad("demo", "google"), &stored.client_secret).unwrap(), "g-secret");
+    let (_, _, b) = send(&app, get("/admin/ui/realms/demo/spec", Some(&cookie))).await;
+    assert!(b.contains("alias: google") && !b.contains("g-secret") && !b.contains("client_secret"), "export must omit the secret");
+
+    // the realm page tells the admin which redirect URI to register at the provider
+    let (_, _, b) = send(&app, get("/admin/ui/realms/demo", Some(&cookie))).await;
+    assert!(b.contains("Social login") && b.contains("https://id.example.com/realms/demo/broker/google/callback") && b.contains("encrypted"), "{b}");
+
+    // omitting the secret keeps it; changing it replaces it
+    let keep = edited.replace("  client_secret: g-secret\n", "");
+    let (_, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "plan"), ("yaml", &keep)], Some(&cookie))).await;
+    assert!(b.contains("= identity_provider google"), "{b}");
+    let (_, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "plan"), ("yaml", &edited.replace("g-secret", "rotated"))], Some(&cookie))).await;
+    assert!(b.contains("~ identity_provider google") && b.contains("client_secret"), "{b}");
+
+    // dropping the provider from the file keeps it (apply never deletes)
+    let (_, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "plan"), ("yaml", &yaml)], Some(&cookie))).await;
+    assert!(b.contains("identity provider google") && b.contains("kept"), "{b}");
+
+    // unlink from the console
+    link(&store, "alice", "google", "g-1");
+    let (_, _, b) = send(&app, get("/admin/ui/realms/demo", Some(&cookie))).await;
+    assert!(b.contains("Linked sign-ins") && b.contains("unlink"));
+    let alice = store.get_user_by_username("demo", "alice").unwrap().unwrap();
+    let url = format!("/admin/ui/realms/demo/users/{}/unlink/google", alice.id);
+    assert_eq!(send(&app, post(&url, &[("csrf", "wrong")], Some(&cookie))).await.0, StatusCode::FORBIDDEN);
+    assert!(store.find_identity("demo", "google", "g-1").unwrap().is_some());
+    let (_, h, _) = send(&app, post(&url, &[("csrf", &csrf)], Some(&cookie))).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("ok=identity-unlinked"));
+    assert!(store.find_identity("demo", "google", "g-1").unwrap().is_none());
+    let (_, h, _) = send(&app, post(&url, &[("csrf", &csrf)], Some(&cookie))).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("err=not-found"));
+    let (_, _, b) = send(&app, get("/admin/ui/realms/demo/audit", Some(&cookie))).await;
+    assert!(b.contains("user.unlink"));
+
+    // deleting a user takes their links with them
+    let bob_id = link(&store, "bob", "google", "g-2");
+    let (_, h, _) = send(&app, post(&format!("/admin/ui/realms/demo/users/{bob_id}/delete"), &[("csrf", &csrf)], Some(&cookie))).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("ok=user-deleted"));
+    assert!(store.find_identity("demo", "google", "g-2").unwrap().is_none());
+    assert!(store.list_identities("demo", &bob_id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn identity_provider_validation_lists_every_problem() {
+    let m = rampart_core::keyring::MasterKey::from_base64(&rampart_core::keyring::MasterKey::generate()).unwrap();
+    let (app, store) = setup_social(&m);
+    let (cookie, csrf) = sign_in(&app).await;
+    let bad = "realm: demo
+identity_providers:
+- {alias: BAD ALIAS, kind: google, client_id: x, client_secret: s}
+- {alias: a1, kind: github, client_id: x, client_secret: s}
+- {alias: a2, kind: google, client_id: x, client_secret: s, issuer: 'https://x.test'}
+- {alias: a3, kind: oidc, client_id: x, client_secret: s, issuer: 'http://insecure.test'}
+- {alias: a4, kind: microsoft, client_id: x, client_secret: s, allowed_domains: [example.com]}
+- {alias: a5, kind: microsoft, client_id: x, client_secret: s, tenant: not-a-guid}
+- {alias: a7, kind: google, client_id: x, client_secret: s, allowed_domains: ['Example.COM']}
+- {alias: a8, kind: google, client_id: '', client_secret: s}
+- {alias: a9, kind: google, client_id: x, client_secret: s}
+- {alias: a9, kind: google, client_id: x, client_secret: s}
+";
+    let (s, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "apply"), ("yaml", bad)], Some(&cookie))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    for needle in [
+        "alias must be", "is not supported (use google, microsoft or oidc)", "takes no issuer or tenant", "https issuer URL",
+        "allowed_domains is not supported for microsoft", "tenant must be common", "must be a lowercase domain", "client_id is required", "defined twice",
+    ] {
+        assert!(b.contains(needle), "missing `{needle}` in:\n{b}");
+    }
+    assert!(store.list_idps("demo").unwrap().is_empty());
+
+    // a new provider needs its secret
+    let (s, _, b) = send(
+        &app,
+        post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "apply"), ("yaml", "realm: demo\nidentity_providers:\n- {alias: g, kind: google, client_id: x}\n")], Some(&cookie)),
+    )
+    .await;
+    assert!(s == StatusCode::UNPROCESSABLE_ENTITY && b.contains("client_secret is required"), "{b}");
+    assert!(store.list_idps("demo").unwrap().is_empty());
+}

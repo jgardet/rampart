@@ -3,6 +3,8 @@ use std::{collections::HashMap, sync::Mutex};
 pub const WINDOW_SECS: i64 = 900;
 pub const MAX_USER_FAILS: u32 = 8;
 pub const MAX_IP_FAILS: u32 = 40;
+/// Failed secret checks per (client, source IP) in one window.
+pub const MAX_CLIENT_FAILS: u32 = 10;
 
 /// Fixed-window failure counter. Checked *before* password hashing so a flood cannot burn CPU.
 /// Trade-off, by design: an attacker can lock a known username for the window; the per-IP limit
