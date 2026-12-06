@@ -1,6 +1,6 @@
 # Rampart
 
-**One binary, one database file — an OpenID Connect provider small enough to hold in your head.**
+**One binary, one database file: an OpenID Connect provider small enough to hold in your head.**
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](LICENSE-MIT)
 [![Rust: stable](https://img.shields.io/badge/rust-stable-orange)](https://www.rust-lang.org)
@@ -24,21 +24,21 @@ at rest, realms described in YAML with a plan/apply workflow, and a server-rende
 |---|---|
 | **OIDC done right** | Auth-code + PKCE S256 mandatory, refresh rotation, reuse revokes the whole token family, discovery, JWKS, introspection, RP-initiated logout |
 | **Passwords, TOTP + passkeys** | argon2id, authenticator-app codes with one-use recovery codes, username-first WebAuthn with required user verification, throttling before hashing |
-| **Social login** | Google, Microsoft, any OIDC issuer — links are keyed by provider subject, unverified e-mails are never trusted, linking needs a password proof |
+| **Social login** | Google, Microsoft, any OIDC issuer; links are keyed by provider subject, unverified e-mails are never trusted, linking needs a password proof |
 | **Keys that stay sealed** | ES256 signing, scheduled rotation with a grace period; signing keys, provider secrets and TOTP secrets encrypted at rest under a master key |
 | **Config as code** | YAML realm specs; `rampart apply --dry-run` prints a `+ ~ =` plan before anything writes |
-| **Zero-JS admin** | Server-rendered console, CSRF-protected forms, audit log — no build step, no SPA |
-| **Single binary** | SQLite inside, OpenSSL vendored — nothing to deploy but one file |
+| **Zero-JS admin** | Server-rendered console, CSRF-protected forms, audit log. No build step, no SPA |
+| **Single binary** | SQLite inside, OpenSSL vendored: nothing to deploy but one file |
 | **Keycloak escape hatch** | `rampart import-keycloak` converts realm exports, PBKDF2 password hashes included |
 
 ## Contents
 
-[What works today](#what-works-today) · [Quickstart](#quickstart) · [Migrating from Keycloak](#migrating-from-keycloak) ·
-[Admin console and API](#admin-console-and-api) · [Social login](#social-login-google-microsoft-any-oidc-issuer) ·
-[Passkeys](#passkeys) · [Signing keys](#signing-keys) · [Configuration](#configuration) ·
-[HTTP endpoints](#http-endpoints) · [Defaults and limits](#defaults-and-limits) · [Deployment notes](#deployment-notes) ·
-[Architecture](#architecture) · [Verification](#verification) · [Known limitations](#known-limitations) ·
-[Backlog](BACKLOG.md) · [License](#license)
+[What works today](#what-works-today) | [Quickstart](#quickstart) | [Migrating from Keycloak](#migrating-from-keycloak) |
+[Admin console and API](#admin-console-and-api) | [Social login](#social-login-google-microsoft-any-oidc-issuer) |
+[Passkeys](#passkeys) | [Signing keys](#signing-keys) | [Configuration](#configuration) |
+[HTTP endpoints](#http-endpoints) | [Defaults and limits](#defaults-and-limits) | [Deployment notes](#deployment-notes) |
+[Architecture](#architecture) | [Verification](#verification) | [Known limitations](#known-limitations) |
+[Backlog](BACKLOG.md) | [License](#license)
 
 ## What works today
 
@@ -342,7 +342,7 @@ Also `/realms/{realm}/.well-known/openid-configuration`, `/realms/{realm}/accoun
 | Signing key rotation | every 90 days (configurable); retired key published for access-token TTL + 5 min, deleted after 90 days |
 | Admin console session / sign-in throttle | 1 h / 10 failures per IP per 15 min |
 | WebAuthn challenge | 5 min, single use |
-| TOTP parameters | SHA-1, 6 digits, 30 s steps, ±1 step; accepted steps cannot be replayed |
+| TOTP parameters | SHA-1, 6 digits, 30 s steps, one-step clock-skew allowance; accepted steps cannot be replayed |
 | TOTP recovery codes | 8 codes, one use each, 60 bits of entropy, only SHA-256 digests stored |
 | Pending second-factor ticket | 10 min, single use at completion |
 | Passkeys per user | 10 |
@@ -435,13 +435,13 @@ conformance suite, behaviour under load, and anything on non-Linux platforms.
 
 ## Backlog
 
-Planned work lives in [BACKLOG.md](BACKLOG.md) — grouped by theme, roughly in the order it should be tackled.
+Planned work lives in [BACKLOG.md](BACKLOG.md), grouped by theme, roughly in the order it should be tackled.
 
 ## License
 
 Licensed under either of
 
-- Apache License, Version 2.0 — [LICENSE-APACHE](LICENSE-APACHE)
-- MIT license — [LICENSE-MIT](LICENSE-MIT)
+- Apache License, Version 2.0: [LICENSE-APACHE](LICENSE-APACHE)
+- MIT license: [LICENSE-MIT](LICENSE-MIT)
 
 at your option.
