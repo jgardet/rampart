@@ -67,7 +67,8 @@ impl Mock {
         let pem = keyring::new_key_pem().unwrap();
         let sk = SecretKey::from_pkcs8_pem(&pem).unwrap();
         let pt = sk.public_key().to_sec1_point(false);
-        let jwk = json!({"kty":"EC","crv":"P-256","use":"sig","alg":"ES256","kid":"up-1","x":B64.encode(pt.x().unwrap()),"y":B64.encode(pt.y().unwrap())});
+        let jwk =
+            json!({"kty":"EC","crv":"P-256","use":"sig","alg":"ES256","kid":"up-1","x":B64.encode(pt.x().unwrap()),"y":B64.encode(pt.y().unwrap())});
         Arc::new(Mock {
             pem,
             other_pem: keyring::new_key_pem().unwrap(),
@@ -113,7 +114,12 @@ async fn up_token(State(m): State<Arc<Mock>>, Form(f): Form<HashMap<String, Stri
     *m.last_form.lock().unwrap() = f.clone();
     let get = |k: &str| f.get(k).map(String::as_str).unwrap_or("");
     let pkce_ok = crypto::sha256_b64(get("code_verifier")) == *m.challenge.lock().unwrap();
-    if get("grant_type") != "authorization_code" || get("client_id") != "g-client" || get("client_secret") != "g-secret" || get("code") != "up-code" || !pkce_ok {
+    if get("grant_type") != "authorization_code"
+        || get("client_id") != "g-client"
+        || get("client_secret") != "g-secret"
+        || get("code") != "up-code"
+        || !pkce_ok
+    {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_grant"}))).into_response();
     }
     let claims = m.claims.lock().unwrap().clone();
@@ -302,7 +308,11 @@ fn user_count(env: &Env) -> usize {
 async fn exchange(env: &Env, code: &str) -> Value {
     let (s, _, b) = send(
         &env.app,
-        post_form(&format!("{BASE}/token"), &[("grant_type", "authorization_code"), ("client_id", "web"), ("code", code), ("redirect_uri", CB), ("code_verifier", VERIFIER)], None),
+        post_form(
+            &format!("{BASE}/token"),
+            &[("grant_type", "authorization_code"), ("client_id", "web"), ("code", code), ("redirect_uri", CB), ("code_verifier", VERIFIER)],
+            None,
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -343,7 +353,15 @@ async fn google_signin_creates_an_account_and_continues_the_authorization() {
 
     // the local code works like any other; the account was created from the verified e-mail
     let t = exchange(&env, &q["code"]).await;
-    let ui = send(&env.app, Request::builder().uri(format!("{BASE}/userinfo")).header(header::AUTHORIZATION, format!("Bearer {}", t["access_token"].as_str().unwrap())).body(Body::empty()).unwrap()).await;
+    let ui = send(
+        &env.app,
+        Request::builder()
+            .uri(format!("{BASE}/userinfo"))
+            .header(header::AUTHORIZATION, format!("Bearer {}", t["access_token"].as_str().unwrap()))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
     assert_eq!(serde_json::from_str::<Value>(&ui.2).unwrap()["preferred_username"], "new.user@example.com");
     let u = env.store.get_user_by_username("demo", "new.user@example.com").unwrap().expect("account created");
     assert_eq!((u.email.as_deref(), u.password_hash.is_none()), (Some("new.user@example.com"), true));
@@ -398,19 +416,22 @@ async fn existing_account_is_linked_only_after_password_proof() {
     let _ = cookie2;
     let (s, _, b) = send(&env.app, post_form(&link, &[("ticket", &ticket), ("username", "alice"), ("password", "wrong")], Some(&cookie2b))).await;
     assert!(s == StatusCode::UNAUTHORIZED && b.contains("Invalid username or password"));
-    let (s, _, _) = send(&env.app, post_form(&link, &[("ticket", &ticket), ("username", "bob"), ("password", "bob-password")], Some(&cookie2b))).await;
+    let (s, _, _) =
+        send(&env.app, post_form(&link, &[("ticket", &ticket), ("username", "bob"), ("password", "bob-password")], Some(&cookie2b))).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "proof of a different account must not link this identity");
     assert!(env.store.find_identity("demo", "google", "g-77").unwrap().is_none());
 
     // the right proof links and signs in
-    let (s, h, b) = send(&env.app, post_form(&link, &[("ticket", &ticket), ("username", "alice"), ("password", "alice-password")], Some(&cookie2b))).await;
+    let (s, h, b) =
+        send(&env.app, post_form(&link, &[("ticket", &ticket), ("username", "alice"), ("password", "alice-password")], Some(&cookie2b))).await;
     assert_eq!(s, StatusCode::SEE_OTHER, "{b}");
     assert!(h[header::LOCATION].to_str().unwrap().starts_with(CB));
     let alice = env.store.get_user_by_username("demo", "alice").unwrap().unwrap();
     assert_eq!(env.store.find_identity("demo", "google", "g-77").unwrap().unwrap().user_id, alice.id);
     assert_eq!(user_count(&env), before);
     // the ticket is single use, and the next sign-in is direct
-    let (s, _, _) = send(&env.app, post_form(&link, &[("ticket", &ticket), ("username", "alice"), ("password", "alice-password")], Some(&cookie2b))).await;
+    let (s, _, _) =
+        send(&env.app, post_form(&link, &[("ticket", &ticket), ("username", "alice"), ("password", "alice-password")], Some(&cookie2b))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     let (s, _, _) = google_flow(&env, json!({"sub": "g-77", "email": "alice@example.com", "email_verified": true})).await;
     assert_eq!(s, StatusCode::SEE_OTHER);
@@ -459,7 +480,11 @@ async fn state_is_bound_to_the_browser_and_single_use() {
 
     // the provider reporting an error is shown calmly and consumes the state
     let (up, cookie3, _) = start(&env, "google").await;
-    let (s, _, b) = send(&env.app, get_req(&format!("{R}/broker/google/callback?{}", form(&[("error", "access_denied"), ("state", &up["state"])])), Some(&cookie3))).await;
+    let (s, _, b) = send(
+        &env.app,
+        get_req(&format!("{R}/broker/google/callback?{}", form(&[("error", "access_denied"), ("state", &up["state"])])), Some(&cookie3)),
+    )
+    .await;
     assert!(s == StatusCode::BAD_REQUEST && b.contains("did not complete") && b.contains("access_denied"));
     assert_eq!(callback(&env, "google", &up["state"], Some(&cookie3)).await.0, StatusCode::BAD_REQUEST);
 }
@@ -643,4 +668,47 @@ async fn corp_flow(env: &Env, extra: Value) -> (StatusCode, HeaderMap, String) {
     let (up, cookie, _) = start(env, "corp").await;
     env.mock.set(claims("https://idp.example.test", &up, extra), &up["code_challenge"]);
     callback(env, "corp", &up["state"], Some(&cookie)).await
+}
+
+#[tokio::test]
+async fn linking_an_account_also_requires_totp_when_enrolled() {
+    let env = Env::google(GOOGLE_AUTO);
+    let alice = env.store.get_user_by_username("demo", "alice").unwrap().unwrap();
+    let secret = rampart_core::totp::generate_secret();
+    let rec = rampart_core::model::TotpRecord {
+        realm: "demo".into(),
+        user_id: alice.id.clone(),
+        secret: secret.clone(),
+        created_at: crypto::now(),
+        last_step: None,
+        recovery_count: 1,
+    };
+    env.store.save_totp(&rec, &[rampart_core::totp::hash_recovery_code("AAAA-BBBB-CCCC")]).unwrap();
+
+    let google = json!({"sub": "g-mfa-link", "email": "alice@example.com", "email_verified": true});
+    let (up, browser, _) = start(&env, "google").await;
+    env.mock.set(claims(GOOGLE, &up, google), &up["code_challenge"]);
+    let (s, _, b) = callback(&env, "google", &up["state"], Some(&browser)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let link_ticket = between(&b, "name=\"ticket\" value=\"", "\"").to_string();
+    let link = format!("{R}/broker/google/link");
+
+    // The password is right, but linking still cannot complete before the second factor.
+    let (s, h, challenge) =
+        send(&env.app, post_form(&link, &[("ticket", &link_ticket), ("username", "alice"), ("password", "alice-password")], Some(&browser))).await;
+    assert!(s == StatusCode::OK && challenge.contains("Two-factor sign-in"), "{challenge}");
+    assert!(h.get(header::LOCATION).is_none());
+    assert!(env.store.find_identity("demo", "google", "g-mfa-link").unwrap().is_none());
+
+    let mfa_ticket = between(&challenge, "name=\"ticket\" value=\"", "\"").to_string();
+    let verify = format!("{R}/mfa/verify");
+    let (s, _, _) = send(&env.app, post_form(&verify, &[("ticket", &mfa_ticket), ("code", "000000")], Some(&browser))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert!(env.store.find_identity("demo", "google", "g-mfa-link").unwrap().is_none());
+
+    let code = rampart_core::totp::code_at(&secret, crypto::now()).unwrap();
+    let (s, h, b) = send(&env.app, post_form(&verify, &[("ticket", &mfa_ticket), ("code", &code)], Some(&browser))).await;
+    assert_eq!(s, StatusCode::SEE_OTHER, "{b}");
+    assert!(h[header::LOCATION].to_str().unwrap().starts_with(CB));
+    assert_eq!(env.store.find_identity("demo", "google", "g-mfa-link").unwrap().unwrap().user_id, alice.id);
 }

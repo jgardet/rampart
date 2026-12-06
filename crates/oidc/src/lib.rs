@@ -1,18 +1,19 @@
 //! OpenID Connect provider endpoints, wire-compatible with Keycloak's URL layout:
 //! `/realms/{realm}/protocol/openid-connect/{auth,token,certs,userinfo,revoke,token/introspect}`.
 mod authorize;
-mod csrf;
 mod broker;
+mod csrf;
 mod keys;
 mod limiter;
+mod mfa;
 mod passkey;
-pub mod upstream;
 mod token;
+pub mod upstream;
 
 use axum::{
     extract::{ConnectInfo, Path, Request, State},
-    middleware::{self, Next},
     http::{header, HeaderName, HeaderValue, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Router,
@@ -31,6 +32,7 @@ pub struct AppState {
     pub master_key: Option<rampart_core::keyring::MasterKey>,
     pub(crate) limiter: limiter::Limiter,
     pub(crate) ceremonies: passkey::Ceremonies,
+    pub(crate) mfa: mfa::Mfa,
     /// Outbound HTTP used for social login; replaceable in tests.
     pub http: Arc<dyn upstream::UpstreamHttp>,
     pub(crate) upstream: upstream::UpstreamCache,
@@ -46,12 +48,7 @@ pub(crate) struct ClientIp(pub String);
 async fn stamp_ip(State(st): State<Shared>, mut req: Request, next: Next) -> Response {
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_string());
     let ip = if st.trust_proxy {
-        req.headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.rsplit(',').next())
-            .map(|v| v.trim().to_string())
-            .or(peer)
+        req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit(',').next()).map(|v| v.trim().to_string()).or(peer)
     } else {
         peer
     };
@@ -79,7 +76,19 @@ async fn harden_response(req: Request, next: Next) -> Response {
 
 impl AppState {
     pub fn new(store: Arc<dyn Store>, issuer_base: impl Into<String>, trust_proxy: bool) -> Self {
-        Self { store, issuer_base: issuer_base.into(), trust_proxy, master_key: None, limiter: limiter::Limiter::default(), ceremonies: passkey::Ceremonies::default(), http: Arc::new(upstream::ReqwestHttp::new()), upstream: upstream::UpstreamCache::default(), broker: broker::Broker::default(), csrf_secret: rampart_core::crypto::random_token(32) }
+        Self {
+            store,
+            issuer_base: issuer_base.into(),
+            trust_proxy,
+            master_key: None,
+            limiter: limiter::Limiter::default(),
+            ceremonies: passkey::Ceremonies::default(),
+            mfa: mfa::Mfa::default(),
+            http: Arc::new(upstream::ReqwestHttp::new()),
+            upstream: upstream::UpstreamCache::default(),
+            broker: broker::Broker::default(),
+            csrf_secret: rampart_core::crypto::random_token(32),
+        }
     }
     pub fn with_http(mut self, http: Arc<dyn upstream::UpstreamHttp>) -> Self {
         self.http = http;
@@ -114,6 +123,12 @@ pub fn router(state: Shared) -> Router {
         .route("/realms/:realm/account/passkeys/register/start", post(passkey::reg_start))
         .route("/realms/:realm/account/passkeys/register/finish", post(passkey::reg_finish))
         .route("/realms/:realm/account/passkeys/delete", post(passkey::pk_delete))
+        .route("/realms/:realm/account/totp/start", post(mfa::account_start))
+        .route("/realms/:realm/account/totp/disable", post(mfa::account_disable))
+        .route("/realms/:realm/account/totp/recovery", post(mfa::account_recovery))
+        .route("/realms/:realm/mfa/verify", post(mfa::verify))
+        .route("/realms/:realm/mfa/enroll", post(mfa::enroll))
+        .route("/realms/:realm/mfa/continue", post(mfa::finish))
         .route(&format!("{p}/passkey/start"), post(passkey::login_start))
         .route(&format!("{p}/passkey/finish"), post(passkey::login_finish))
         .route("/realms/:realm/static/passkey.js", get(passkey::script))
@@ -131,12 +146,7 @@ pub(crate) fn internal<E: std::fmt::Display>(e: E) -> Response {
 }
 
 pub(crate) fn json_nostore(status: StatusCode, v: Value) -> Response {
-    (
-        status,
-        [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
-        axum::Json(v),
-    )
-        .into_response()
+    (status, [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")], axum::Json(v)).into_response()
 }
 
 async fn discovery(State(st): State<Shared>, Path(realm): Path<String>) -> Response {

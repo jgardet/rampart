@@ -1,0 +1,18 @@
+initial password login status 303 OK
+account page status 200 OK
+enrollment page status 200 OK
+enrollment page has qr True has otpauth True
+enrollment activation status 200 OK
+recovery codes shown 8 OK
+recovery continue status 303 OK
+password login challenge status 200 OK
+wrong authenticator code status 401 OK
+password login challenge status 200 OK
+fresh authenticator code status 303 OK
+password login challenge status 200 OK
+replayed authenticator code status 401 OK
+password login challenge status 200 OK
+first recovery code status 303 OK
+password login challenge status 200 OK
+replayed recovery code status 401 OK
+totpprobe complete

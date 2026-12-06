@@ -135,7 +135,11 @@ pub async fn login(State(st): State<Shared>, Path((realm, alias)): Path<(String,
     };
     let unavailable = |why: String| {
         tracing::error!("social login ({realm}/{alias}): {why}");
-        page(StatusCode::BAD_GATEWAY, "Sign-in unavailable", &format!("We could not reach {}. Try again, or use another sign-in method.", label(&idp)))
+        page(
+            StatusCode::BAD_GATEWAY,
+            "Sign-in unavailable",
+            &format!("We could not reach {}. Try again, or use another sign-in method.", label(&idp)),
+        )
     };
     let disc = match upstream::discover(st.http.as_ref(), &st.upstream, &idp).await {
         Ok(d) => d,
@@ -208,15 +212,23 @@ pub async fn callback(
         page(StatusCode::BAD_REQUEST, "Sign-in failed", "Your sign-in could not be completed. Please start again from the application.")
     };
 
-    let Some(state) = q.state.clone() else { return bad("missing state") };
+    let Some(state) = q.state.clone() else {
+        return bad("missing state");
+    };
     // the state is consumed by any attempt, successful or not
     let entry = st.broker.take(&state);
-    let Some(browser) = authorize::cookie_value(&headers, COOKIE) else { return bad("missing browser cookie") };
-    let Some(entry) = entry else { return bad("unknown or already used state") };
+    let Some(browser) = authorize::cookie_value(&headers, COOKIE) else {
+        return bad("missing browser cookie");
+    };
+    let Some(entry) = entry else {
+        return bad("unknown or already used state");
+    };
     if entry.realm != realm || entry.expires_at < now || !crypto::ct_eq(&entry.cookie_hash, &crypto::sha256_b64(browser)) {
         return bad("state does not belong to this browser or has expired");
     }
-    let Pending::Auth { alias: a, params, verifier, nonce } = entry.pending else { return bad("wrong kind of state") };
+    let Pending::Auth { alias: a, params, verifier, nonce } = entry.pending else {
+        return bad("wrong kind of state");
+    };
     if a != alias {
         return bad("state belongs to another provider");
     }
@@ -227,9 +239,15 @@ pub async fn callback(
     if let Some(err) = q.error {
         let code: String = err.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(40).collect();
         audit::log(st.store.as_ref(), Some(&realm), &alias, "broker.failure", &format!("provider returned error {code}; ip={}", ip.0));
-        return page(StatusCode::BAD_REQUEST, "Sign-in cancelled", &format!("{} did not complete the sign-in ({code}). You can try again.", label(&idp)));
+        return page(
+            StatusCode::BAD_REQUEST,
+            "Sign-in cancelled",
+            &format!("{} did not complete the sign-in ({code}). You can try again.", label(&idp)),
+        );
     }
-    let Some(code) = q.code else { return bad("no code and no error") };
+    let Some(code) = q.code else {
+        return bad("no code and no error");
+    };
     if let Err(r) = authorize::validate(&st, &realm, &params) {
         return r;
     }
@@ -271,7 +289,13 @@ pub async fn callback(
         Err(e) => return bad(&e),
     };
     if !domain_ok(&idp, &ident) {
-        audit::log(st.store.as_ref(), Some(&realm), &alias, "broker.failure", &format!("domain not allowed; sub={}; ip={}", short(&ident.subject), ip.0));
+        audit::log(
+            st.store.as_ref(),
+            Some(&realm),
+            &alias,
+            "broker.failure",
+            &format!("domain not allowed; sub={}; ip={}", short(&ident.subject), ip.0),
+        );
         return page(StatusCode::FORBIDDEN, "Account not allowed", &format!("This {} account is not allowed to sign in here.", label(&idp)));
     }
 
@@ -285,7 +309,13 @@ pub async fn callback(
             page(StatusCode::FORBIDDEN, title, detail)
         }
         Resolved::Known(user) => {
-            audit::log(st.store.as_ref(), Some(&realm), &user.username, "broker.login", &format!("{alias}; sub={}; ip={}", short(&ident.subject), ip.0));
+            audit::log(
+                st.store.as_ref(),
+                Some(&realm),
+                &user.username,
+                "broker.login",
+                &format!("{alias}; sub={}; ip={}", short(&ident.subject), ip.0),
+            );
             complete(&st, &realm, &params, &user, &headers)
         }
         Resolved::Link(user, identity) => {
@@ -397,6 +427,46 @@ fn resolve(st: &Shared, realm: &str, idp: &IdentityProvider, id: &ExternalIdenti
     Ok(Resolved::Known(user))
 }
 
+/// Links the external identity after local account ownership has been proven (password plus any
+/// required second factor), then completes the original OIDC authorization request.
+pub(crate) fn complete_link(
+    st: &Shared,
+    realm: &str,
+    alias: &str,
+    identity: &ExternalIdentity,
+    user_id: &str,
+    params: &AuthParams,
+    headers: &HeaderMap,
+    ip: &str,
+    browser_hash: &str,
+) -> Response {
+    let bound = authorize::cookie_value(headers, COOKIE).map_or(false, |browser| crypto::ct_eq(&crypto::sha256_b64(browser), browser_hash));
+    if !bound {
+        return page(StatusCode::BAD_REQUEST, "Link request expired", "Please start the sign-in again from the application.");
+    }
+    let user = match st.store.get_user_by_id(realm, user_id) {
+        Ok(Some(u)) if u.enabled => u,
+        Ok(_) => return page(StatusCode::FORBIDDEN, "Account unavailable", "This account is disabled or no longer exists."),
+        Err(e) => return crate::internal(e),
+    };
+    let fed = FederatedIdentity {
+        realm: realm.to_string(),
+        alias: alias.to_string(),
+        subject: identity.subject.clone(),
+        user_id: user.id.clone(),
+        email: identity.email.clone(),
+        created_at: crypto::now(),
+        last_login: Some(crypto::now()),
+    };
+    match st.store.link_identity(&fed) {
+        Ok(true) => {}
+        Ok(false) => return page(StatusCode::CONFLICT, "Already linked", "This sign-in is already linked to an account."),
+        Err(e) => return crate::internal(e),
+    }
+    audit::log(st.store.as_ref(), Some(realm), &user.username, "broker.link", &format!("{alias}; sub={}; ip={ip}", short(&identity.subject)));
+    complete(st, realm, params, &user, headers)
+}
+
 // ---------------------------------------------------------------- step 3 (only when an account must be linked)
 
 #[derive(Deserialize)]
@@ -414,14 +484,20 @@ pub async fn link(
     Form(f): Form<LinkForm>,
 ) -> Response {
     let expired = || page(StatusCode::BAD_REQUEST, "Link request expired", "Please start the sign-in again from the application.");
-    let Some(browser) = authorize::cookie_value(&headers, COOKIE) else { return expired() };
+    let Some(browser) = authorize::cookie_value(&headers, COOKIE) else {
+        return expired();
+    };
     let chash = crypto::sha256_b64(browser);
-    let Some(entry) = st.broker.take(&f.ticket) else { return expired() };
+    let Some(entry) = st.broker.take(&f.ticket) else {
+        return expired();
+    };
     if entry.realm != realm || entry.expires_at < crypto::now() || !crypto::ct_eq(&entry.cookie_hash, &chash) {
         return expired();
     }
     let (expires_at, pending) = (entry.expires_at, entry.pending);
-    let Pending::Link { alias: a, identity, user_id, username, params } = pending else { return expired() };
+    let Pending::Link { alias: a, identity, user_id, username, params } = pending else {
+        return expired();
+    };
     if a != alias {
         return expired();
     }
@@ -449,27 +525,30 @@ pub async fn link(
     let again = |status: StatusCode, msg: &str, identity: &ExternalIdentity| {
         authorize::html(
             status,
-            web::link_page(&rl.display_name, &label(&idp), identity.email.as_deref().unwrap_or(""), &username, &f.ticket, &format!("/realms/{realm}/broker/{alias}/link"), Some(msg)),
+            web::link_page(
+                &rl.display_name,
+                &label(&idp),
+                identity.email.as_deref().unwrap_or(""),
+                &username,
+                &f.ticket,
+                &format!("/realms/{realm}/broker/{alias}/link"),
+                Some(msg),
+            ),
         )
     };
     match authorize::password_login(&st, &realm, &ip.0, &f.username, &f.password).await {
         Ok(user) if user.id == user_id => {
-            let fed = FederatedIdentity {
-                realm: realm.clone(),
-                alias: alias.clone(),
-                subject: identity.subject.clone(),
-                user_id: user.id.clone(),
-                email: identity.email.clone(),
-                created_at: crypto::now(),
-                last_login: Some(crypto::now()),
-            };
-            match st.store.link_identity(&fed) {
-                Ok(true) => {}
-                Ok(false) => return page(StatusCode::CONFLICT, "Already linked", "This sign-in is already linked to an account."),
-                Err(e) => return crate::internal(e),
+            match crate::mfa::after_password(
+                &st,
+                &rl,
+                &user,
+                crate::mfa::Next::Link { alias: alias.clone(), identity: identity.clone(), params: params.clone(), browser_hash: chash.clone() },
+            ) {
+                Ok(Some(r)) => return r,
+                Ok(None) => {}
+                Err(r) => return r,
             }
-            audit::log(st.store.as_ref(), Some(&realm), &user.username, "broker.link", &format!("{alias}; sub={}; ip={}", short(&identity.subject), ip.0));
-            complete(&st, &realm, &params, &user, &headers)
+            complete_link(&st, &realm, &alias, &identity, &user.id, &params, &headers, &ip.0, &chash)
         }
         Ok(_) => {
             restore(identity.clone(), params);

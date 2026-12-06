@@ -1,8 +1,8 @@
-//! Realm signing keys: generation, rotation and encryption at rest.
+//! Realm signing keys and other secrets: generation, rotation and encryption at rest.
 //!
-//! Keys are P-256 (ES256). With a master key configured, every private key is stored sealed with
-//! ChaCha20-Poly1305, bound to its realm name as associated data so a ciphertext cannot be moved to
-//! another realm. Without one, keys are stored as plaintext PEM (and the server warns about it).
+//! Signing keys are P-256 (ES256). With a master key configured, private keys, provider secrets and
+//! TOTP secrets are stored sealed with ChaCha20-Poly1305 and type/realm/user binding as associated data.
+//! Without one they are stored as plaintext (and the server warns about it).
 use crate::store::Store;
 use base64::{engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chacha20poly1305::{
@@ -63,8 +63,8 @@ pub fn open(key: Option<&MasterKey>, aad: &str, stored: &str) -> Result<String, 
     if !is_sealed(stored) {
         return Ok(stored.to_string());
     }
-    let key = key.ok_or("signing keys are encrypted but no master key is configured (set RAMPART_MASTER_KEY)")?;
-    let bad = || "cannot decrypt a signing key: wrong master key, or the data was altered".to_string();
+    let key = key.ok_or("secrets are encrypted but no master key is configured (set RAMPART_MASTER_KEY)")?;
+    let bad = || "cannot decrypt a sealed secret: wrong master key, or the data was altered".to_string();
     let rest = &stored[PREFIX.len()..];
     let (n, c) = rest.split_once(':').ok_or_else(bad)?;
     let (nonce, ct) = (STANDARD.decode(n).map_err(|_| bad())?, STANDARD.decode(c).map_err(|_| bad())?);
@@ -135,7 +135,12 @@ pub fn idp_aad(realm: &str, alias: &str) -> String {
     format!("idp:{realm}:{alias}")
 }
 
-/// Seals every plaintext signing key and identity-provider secret. Returns how many were converted.
+/// Associated data binding a TOTP secret to its exact user, so ciphertexts cannot be copied between accounts.
+pub fn totp_aad(realm: &str, user_id: &str) -> String {
+    format!("totp:{realm}:{user_id}")
+}
+
+/// Seals every plaintext signing key, identity-provider secret and TOTP secret. Returns how many were converted.
 pub fn encrypt_all(store: &dyn Store, master: &MasterKey) -> Result<usize, String> {
     let mut n = 0;
     for r in store.list_realms().map_err(|e| e.to_string())? {
@@ -151,11 +156,17 @@ pub fn encrypt_all(store: &dyn Store, master: &MasterKey) -> Result<usize, Strin
                 n += 1;
             }
         }
+        for t in store.list_totp(&r.name).map_err(|e| e.to_string())? {
+            if !is_sealed(&t.secret) {
+                store.set_totp_secret(&r.name, &t.user_id, &seal(master, &totp_aad(&r.name, &t.user_id), &t.secret)).map_err(|e| e.to_string())?;
+                n += 1;
+            }
+        }
     }
     Ok(n)
 }
 
-/// Fails if any stored key cannot be read with the given master key (or if keys are sealed and there is none).
+/// Fails if any stored secret cannot be read with the given master key (or if secrets are sealed and there is none).
 pub fn check_all(store: &dyn Store, master: Option<&MasterKey>) -> Result<(), String> {
     for r in store.list_realms().map_err(|e| e.to_string())? {
         for k in store.list_keys(&r.name).map_err(|e| e.to_string())? {
@@ -164,6 +175,10 @@ pub fn check_all(store: &dyn Store, master: Option<&MasterKey>) -> Result<(), St
         for p in store.list_idps(&r.name).map_err(|e| e.to_string())? {
             open(master, &idp_aad(&r.name, &p.alias), &p.client_secret)
                 .map_err(|e| format!("realm '{}', identity provider '{}': {e}", r.name, p.alias))?;
+        }
+        for t in store.list_totp(&r.name).map_err(|e| e.to_string())? {
+            open(master, &totp_aad(&r.name, &t.user_id), &t.secret)
+                .map_err(|e| format!("realm '{}', user '{}': TOTP secret: {e}", r.name, t.user_id))?;
         }
     }
     Ok(())
@@ -174,6 +189,7 @@ pub fn count_plaintext(store: &dyn Store) -> Result<usize, String> {
     for r in store.list_realms().map_err(|e| e.to_string())? {
         n += store.list_keys(&r.name).map_err(|e| e.to_string())?.iter().filter(|k| !is_sealed(&k.pem)).count();
         n += store.list_idps(&r.name).map_err(|e| e.to_string())?.iter().filter(|p| !is_sealed(&p.client_secret)).count();
+        n += store.list_totp(&r.name).map_err(|e| e.to_string())?.iter().filter(|t| !is_sealed(&t.secret)).count();
     }
     Ok(n)
 }

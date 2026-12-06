@@ -19,7 +19,8 @@ PRAGMA synchronous=NORMAL;
 PRAGMA busy_timeout=5000;
 CREATE TABLE IF NOT EXISTS realms(
   name TEXT PRIMARY KEY, display_name TEXT NOT NULL,
-  access_ttl INTEGER NOT NULL, refresh_ttl INTEGER NOT NULL);
+  access_ttl INTEGER NOT NULL, refresh_ttl INTEGER NOT NULL,
+  require_totp INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS clients(
   realm TEXT NOT NULL, client_id TEXT NOT NULL, secret_hash TEXT,
   redirect_uris TEXT NOT NULL, public INTEGER NOT NULL,
@@ -44,6 +45,12 @@ CREATE TABLE IF NOT EXISTS passkeys(
   id TEXT NOT NULL, realm TEXT NOT NULL, user_id TEXT NOT NULL, name TEXT NOT NULL, data TEXT NOT NULL,
   created_at INTEGER NOT NULL, last_used INTEGER, PRIMARY KEY(realm, id));
 CREATE INDEX IF NOT EXISTS passkeys_user ON passkeys(realm, user_id);
+CREATE TABLE IF NOT EXISTS user_totp(
+  realm TEXT NOT NULL, user_id TEXT NOT NULL, secret TEXT NOT NULL,
+  created_at INTEGER NOT NULL, last_step INTEGER, PRIMARY KEY(realm, user_id));
+CREATE TABLE IF NOT EXISTS totp_recovery(
+  realm TEXT NOT NULL, user_id TEXT NOT NULL, code_hash TEXT NOT NULL,
+  PRIMARY KEY(realm, user_id, code_hash));
 CREATE TABLE IF NOT EXISTS audit(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, realm TEXT, actor TEXT NOT NULL,
   action TEXT NOT NULL, detail TEXT NOT NULL);
@@ -76,6 +83,7 @@ impl SqliteStore {
             ("refresh_tokens", "used", "INTEGER NOT NULL DEFAULT 0"),
             ("refresh_tokens", "sid", "TEXT"),
             ("auth_codes", "sid", "TEXT"),
+            ("realms", "require_totp", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             if has(t, col)? == Some(false) {
                 conn.execute(&format!("ALTER TABLE {t} ADD COLUMN {col} {ddl}"), []).map_err(e)?;
@@ -84,9 +92,8 @@ impl SqliteStore {
         conn.execute_batch(SCHEMA).map_err(e)?;
         // v0.2/v0.3 kept one key per realm in `signing_keys`; carry it over as the active key (its age is
         // unknown, so the rotation clock starts now) and drop the old table.
-        let legacy: i64 = conn
-            .query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='signing_keys'", [], |r| r.get(0))
-            .map_err(e)?;
+        let legacy: i64 =
+            conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='signing_keys'", [], |r| r.get(0)).map_err(e)?;
         if legacy > 0 {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
             conn.execute(
@@ -115,14 +122,7 @@ fn client_row(r: &Row) -> rusqlite::Result<Client> {
 }
 
 fn user_row(r: &Row) -> rusqlite::Result<User> {
-    Ok(User {
-        id: r.get(0)?,
-        realm: r.get(1)?,
-        username: r.get(2)?,
-        email: r.get(3)?,
-        password_hash: r.get(4)?,
-        enabled: r.get::<_, i64>(5)? != 0,
-    })
+    Ok(User { id: r.get(0)?, realm: r.get(1)?, username: r.get(2)?, email: r.get(3)?, password_hash: r.get(4)?, enabled: r.get::<_, i64>(5)? != 0 })
 }
 
 const IDP_COLS: &str = "realm, alias, kind, client_id, client_secret, issuer, tenant, allowed_domains, auto_create";
@@ -161,10 +161,16 @@ const CLIENT_COLS: &str = "realm, client_id, secret_hash, redirect_uris, public"
 impl Store for SqliteStore {
     fn list_realms(&self) -> StoreResult<Vec<Realm>> {
         let c = self.c();
-        let mut st = c.prepare("SELECT name,display_name,access_ttl,refresh_ttl FROM realms ORDER BY name").map_err(e)?;
+        let mut st = c.prepare("SELECT name,display_name,access_ttl,refresh_ttl,require_totp FROM realms ORDER BY name").map_err(e)?;
         let rows = st
             .query_map([], |r| {
-                Ok(Realm { name: r.get(0)?, display_name: r.get(1)?, access_token_ttl_secs: r.get(2)?, refresh_token_ttl_secs: r.get(3)? })
+                Ok(Realm {
+                    name: r.get(0)?,
+                    display_name: r.get(1)?,
+                    access_token_ttl_secs: r.get(2)?,
+                    refresh_token_ttl_secs: r.get(3)?,
+                    require_totp: r.get::<_, i64>(4)? != 0,
+                })
             })
             .map_err(e)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(e)
@@ -195,9 +201,7 @@ impl Store for SqliteStore {
         let lim = limit.min(1000) as i64;
         match realm {
             Some(rl) => {
-                let mut st = c
-                    .prepare("SELECT ts,realm,actor,action,detail FROM audit WHERE realm=?1 ORDER BY id DESC LIMIT ?2")
-                    .map_err(e)?;
+                let mut st = c.prepare("SELECT ts,realm,actor,action,detail FROM audit WHERE realm=?1 ORDER BY id DESC LIMIT ?2").map_err(e)?;
                 let rows = st.query_map(params![rl, lim], map).map_err(e)?;
                 rows.collect::<Result<Vec<_>, _>>().map_err(e)
             }
@@ -212,9 +216,9 @@ impl Store for SqliteStore {
     fn upsert_realm(&self, r: &Realm) -> StoreResult<()> {
         self.c()
             .execute(
-                "INSERT INTO realms(name,display_name,access_ttl,refresh_ttl) VALUES(?1,?2,?3,?4)
-                 ON CONFLICT(name) DO UPDATE SET display_name=?2, access_ttl=?3, refresh_ttl=?4",
-                params![r.name, r.display_name, r.access_token_ttl_secs, r.refresh_token_ttl_secs],
+                "INSERT INTO realms(name,display_name,access_ttl,refresh_ttl,require_totp) VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(name) DO UPDATE SET display_name=?2, access_ttl=?3, refresh_ttl=?4, require_totp=?5",
+                params![r.name, r.display_name, r.access_token_ttl_secs, r.refresh_token_ttl_secs, r.require_totp as i64],
             )
             .map(|_| ())
             .map_err(e)
@@ -222,12 +226,13 @@ impl Store for SqliteStore {
 
     fn get_realm(&self, name: &str) -> StoreResult<Option<Realm>> {
         self.c()
-            .query_row("SELECT name,display_name,access_ttl,refresh_ttl FROM realms WHERE name=?1", [name], |r| {
+            .query_row("SELECT name,display_name,access_ttl,refresh_ttl,require_totp FROM realms WHERE name=?1", [name], |r| {
                 Ok(Realm {
                     name: r.get(0)?,
                     display_name: r.get(1)?,
                     access_token_ttl_secs: r.get(2)?,
                     refresh_token_ttl_secs: r.get(3)?,
+                    require_totp: r.get::<_, i64>(4)? != 0,
                 })
             })
             .optional()
@@ -248,20 +253,14 @@ impl Store for SqliteStore {
 
     fn get_client(&self, realm: &str, client_id: &str) -> StoreResult<Option<Client>> {
         self.c()
-            .query_row(
-                &format!("SELECT {CLIENT_COLS} FROM clients WHERE realm=?1 AND client_id=?2"),
-                params![realm, client_id],
-                client_row,
-            )
+            .query_row(&format!("SELECT {CLIENT_COLS} FROM clients WHERE realm=?1 AND client_id=?2"), params![realm, client_id], client_row)
             .optional()
             .map_err(e)
     }
 
     fn list_clients(&self, realm: &str) -> StoreResult<Vec<Client>> {
         let c = self.c();
-        let mut st = c
-            .prepare(&format!("SELECT {CLIENT_COLS} FROM clients WHERE realm=?1 ORDER BY client_id"))
-            .map_err(e)?;
+        let mut st = c.prepare(&format!("SELECT {CLIENT_COLS} FROM clients WHERE realm=?1 ORDER BY client_id")).map_err(e)?;
         let rows = st.query_map([realm], client_row).map_err(e)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(e)
     }
@@ -279,27 +278,18 @@ impl Store for SqliteStore {
 
     fn get_user_by_username(&self, realm: &str, username: &str) -> StoreResult<Option<User>> {
         self.c()
-            .query_row(
-                &format!("SELECT {USER_COLS} FROM users WHERE realm=?1 AND username=?2"),
-                params![realm, username],
-                user_row,
-            )
+            .query_row(&format!("SELECT {USER_COLS} FROM users WHERE realm=?1 AND username=?2"), params![realm, username], user_row)
             .optional()
             .map_err(e)
     }
 
     fn get_user_by_id(&self, realm: &str, id: &str) -> StoreResult<Option<User>> {
-        self.c()
-            .query_row(&format!("SELECT {USER_COLS} FROM users WHERE realm=?1 AND id=?2"), params![realm, id], user_row)
-            .optional()
-            .map_err(e)
+        self.c().query_row(&format!("SELECT {USER_COLS} FROM users WHERE realm=?1 AND id=?2"), params![realm, id], user_row).optional().map_err(e)
     }
 
     fn list_users(&self, realm: &str) -> StoreResult<Vec<User>> {
         let c = self.c();
-        let mut st = c
-            .prepare(&format!("SELECT {USER_COLS} FROM users WHERE realm=?1 ORDER BY username"))
-            .map_err(e)?;
+        let mut st = c.prepare(&format!("SELECT {USER_COLS} FROM users WHERE realm=?1 ORDER BY username")).map_err(e)?;
         let rows = st.query_map([realm], user_row).map_err(e)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(e)
     }
@@ -307,7 +297,7 @@ impl Store for SqliteStore {
     fn delete_user(&self, realm: &str, user_id: &str) -> StoreResult<bool> {
         let mut c = self.c();
         let tx = c.transaction().map_err(e)?;
-        for table in ["sessions", "refresh_tokens", "passkeys", "auth_codes", "federated_identities"] {
+        for table in ["sessions", "refresh_tokens", "passkeys", "auth_codes", "federated_identities", "user_totp", "totp_recovery"] {
             tx.execute(&format!("DELETE FROM {table} WHERE realm=?1 AND user_id=?2"), params![realm, user_id]).map_err(e)?;
         }
         let n = tx.execute("DELETE FROM users WHERE realm=?1 AND id=?2", params![realm, user_id]).map_err(e)?;
@@ -321,8 +311,17 @@ impl Store for SqliteStore {
                 "INSERT INTO auth_codes(code_hash,realm,client_id,user_id,redirect_uri,scope,nonce,code_challenge,expires_at,auth_time,sid)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                 params![
-                    a.code_hash, a.realm, a.client_id, a.user_id, a.redirect_uri, a.scope, a.nonce,
-                    a.code_challenge, a.expires_at, a.auth_time, a.sid
+                    a.code_hash,
+                    a.realm,
+                    a.client_id,
+                    a.user_id,
+                    a.redirect_uri,
+                    a.scope,
+                    a.nonce,
+                    a.code_challenge,
+                    a.expires_at,
+                    a.auth_time,
+                    a.sid
                 ],
             )
             .map(|_| ())
@@ -420,13 +419,9 @@ impl Store for SqliteStore {
 
     fn list_keys(&self, realm: &str) -> StoreResult<Vec<KeyRecord>> {
         let c = self.c();
-        let mut st = c
-            .prepare("SELECT id,realm,pem,created_at,retired_at FROM realm_keys WHERE realm=?1 ORDER BY id DESC")
-            .map_err(e)?;
+        let mut st = c.prepare("SELECT id,realm,pem,created_at,retired_at FROM realm_keys WHERE realm=?1 ORDER BY id DESC").map_err(e)?;
         let rows = st
-            .query_map([realm], |r| {
-                Ok(KeyRecord { id: r.get(0)?, realm: r.get(1)?, pem: r.get(2)?, created_at: r.get(3)?, retired_at: r.get(4)? })
-            })
+            .query_map([realm], |r| Ok(KeyRecord { id: r.get(0)?, realm: r.get(1)?, pem: r.get(2)?, created_at: r.get(3)?, retired_at: r.get(4)? }))
             .map_err(e)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(e)
     }
@@ -434,9 +429,7 @@ impl Store for SqliteStore {
     fn ensure_active_key(&self, realm: &str, candidate_pem: &str, now: i64) -> StoreResult<()> {
         let mut c = self.c();
         let tx = c.transaction().map_err(e)?;
-        let active: i64 = tx
-            .query_row("SELECT count(*) FROM realm_keys WHERE realm=?1 AND retired_at IS NULL", [realm], |r| r.get(0))
-            .map_err(e)?;
+        let active: i64 = tx.query_row("SELECT count(*) FROM realm_keys WHERE realm=?1 AND retired_at IS NULL", [realm], |r| r.get(0)).map_err(e)?;
         if active == 0 {
             tx.execute("INSERT INTO realm_keys(realm,pem,created_at) VALUES(?1,?2,?3)", params![realm, candidate_pem, now]).map_err(e)?;
         }
@@ -494,10 +487,7 @@ impl Store for SqliteStore {
     }
 
     fn delete_passkey(&self, realm: &str, user_id: &str, id: &str) -> StoreResult<bool> {
-        self.c()
-            .execute("DELETE FROM passkeys WHERE realm=?1 AND user_id=?2 AND id=?3", params![realm, user_id, id])
-            .map(|n| n > 0)
-            .map_err(e)
+        self.c().execute("DELETE FROM passkeys WHERE realm=?1 AND user_id=?2 AND id=?3", params![realm, user_id, id]).map(|n| n > 0).map_err(e)
     }
 
     fn upsert_idp(&self, p: &IdentityProvider) -> StoreResult<()> {
@@ -557,9 +547,7 @@ impl Store for SqliteStore {
 
     fn list_identities(&self, realm: &str, user_id: &str) -> StoreResult<Vec<FederatedIdentity>> {
         let c = self.c();
-        let mut st = c
-            .prepare(&format!("SELECT {FED_COLS} FROM federated_identities WHERE realm=?1 AND user_id=?2 ORDER BY alias"))
-            .map_err(e)?;
+        let mut st = c.prepare(&format!("SELECT {FED_COLS} FROM federated_identities WHERE realm=?1 AND user_id=?2 ORDER BY alias")).map_err(e)?;
         let rows = st.query_map(params![realm, user_id], fed_row).map_err(e)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(e)
     }
@@ -573,21 +561,125 @@ impl Store for SqliteStore {
 
     fn touch_identity(&self, realm: &str, alias: &str, subject: &str, now: i64) -> StoreResult<()> {
         self.c()
-            .execute(
-                "UPDATE federated_identities SET last_login=?4 WHERE realm=?1 AND alias=?2 AND subject=?3",
-                params![realm, alias, subject, now],
-            )
+            .execute("UPDATE federated_identities SET last_login=?4 WHERE realm=?1 AND alias=?2 AND subject=?3", params![realm, alias, subject, now])
             .map(|_| ())
             .map_err(e)
     }
 
     fn find_users_by_email(&self, realm: &str, email: &str) -> StoreResult<Vec<User>> {
         let c = self.c();
-        let mut st = c
-            .prepare(&format!("SELECT {USER_COLS} FROM users WHERE realm=?1 AND lower(email)=lower(?2) ORDER BY username"))
-            .map_err(e)?;
+        let mut st = c.prepare(&format!("SELECT {USER_COLS} FROM users WHERE realm=?1 AND lower(email)=lower(?2) ORDER BY username")).map_err(e)?;
         let rows = st.query_map(params![realm, email], user_row).map_err(e)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(e)
+    }
+
+    fn create_totp(&self, rec: &TotpRecord, recovery_hashes: &[String]) -> StoreResult<bool> {
+        let mut c = self.c();
+        let tx = c.transaction().map_err(e)?;
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO user_totp(realm,user_id,secret,created_at,last_step) VALUES(?1,?2,?3,?4,?5)",
+                params![rec.realm, rec.user_id, rec.secret, rec.created_at, rec.last_step],
+            )
+            .map_err(e)?;
+        if inserted == 0 {
+            return Ok(false);
+        }
+        for h in recovery_hashes {
+            tx.execute("INSERT INTO totp_recovery(realm,user_id,code_hash) VALUES(?1,?2,?3)", params![rec.realm, rec.user_id, h]).map_err(e)?;
+        }
+        tx.commit().map_err(e)?;
+        Ok(true)
+    }
+
+    fn save_totp(&self, rec: &TotpRecord, recovery_hashes: &[String]) -> StoreResult<()> {
+        let mut c = self.c();
+        let tx = c.transaction().map_err(e)?;
+        tx.execute(
+            "INSERT INTO user_totp(realm,user_id,secret,created_at,last_step) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(realm,user_id) DO UPDATE SET secret=?3, last_step=?5",
+            params![rec.realm, rec.user_id, rec.secret, rec.created_at, rec.last_step],
+        )
+        .map_err(e)?;
+        tx.execute("DELETE FROM totp_recovery WHERE realm=?1 AND user_id=?2", params![rec.realm, rec.user_id]).map_err(e)?;
+        for h in recovery_hashes {
+            tx.execute("INSERT INTO totp_recovery(realm,user_id,code_hash) VALUES(?1,?2,?3)", params![rec.realm, rec.user_id, h]).map_err(e)?;
+        }
+        tx.commit().map_err(e)
+    }
+
+    fn get_totp(&self, realm: &str, user_id: &str) -> StoreResult<Option<TotpRecord>> {
+        let c = self.c();
+        c.query_row(
+            "SELECT t.secret,t.created_at,t.last_step,(SELECT count(*) FROM totp_recovery r WHERE r.realm=t.realm AND r.user_id=t.user_id)
+             FROM user_totp t WHERE t.realm=?1 AND t.user_id=?2",
+            params![realm, user_id],
+            |r| {
+                Ok(TotpRecord {
+                    realm: realm.to_string(),
+                    user_id: user_id.to_string(),
+                    secret: r.get(0)?,
+                    created_at: r.get(1)?,
+                    last_step: r.get(2)?,
+                    recovery_count: r.get::<_, i64>(3)? as usize,
+                })
+            },
+        )
+        .optional()
+        .map_err(e)
+    }
+
+    fn list_totp(&self, realm: &str) -> StoreResult<Vec<TotpRecord>> {
+        let c = self.c();
+        let mut st = c
+            .prepare(
+                "SELECT t.user_id,t.secret,t.created_at,t.last_step,(SELECT count(*) FROM totp_recovery r WHERE r.realm=t.realm AND r.user_id=t.user_id)
+                 FROM user_totp t WHERE t.realm=?1 ORDER BY t.user_id",
+            )
+            .map_err(e)?;
+        let rows = st
+            .query_map([realm], |r| {
+                Ok(TotpRecord {
+                    realm: realm.to_string(),
+                    user_id: r.get(0)?,
+                    secret: r.get(1)?,
+                    created_at: r.get(2)?,
+                    last_step: r.get(3)?,
+                    recovery_count: r.get::<_, i64>(4)? as usize,
+                })
+            })
+            .map_err(e)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(e)
+    }
+
+    fn delete_totp(&self, realm: &str, user_id: &str) -> StoreResult<bool> {
+        let mut c = self.c();
+        let tx = c.transaction().map_err(e)?;
+        tx.execute("DELETE FROM totp_recovery WHERE realm=?1 AND user_id=?2", params![realm, user_id]).map_err(e)?;
+        let n = tx.execute("DELETE FROM user_totp WHERE realm=?1 AND user_id=?2", params![realm, user_id]).map_err(e)?;
+        tx.commit().map_err(e)?;
+        Ok(n > 0)
+    }
+
+    fn mark_totp_step(&self, realm: &str, user_id: &str, step: i64) -> StoreResult<bool> {
+        self.c()
+            .execute(
+                "UPDATE user_totp SET last_step=?3 WHERE realm=?1 AND user_id=?2 AND (last_step IS NULL OR last_step<?3)",
+                params![realm, user_id, step],
+            )
+            .map(|n| n > 0)
+            .map_err(e)
+    }
+
+    fn consume_totp_recovery(&self, realm: &str, user_id: &str, code_hash: &str) -> StoreResult<bool> {
+        self.c()
+            .execute("DELETE FROM totp_recovery WHERE realm=?1 AND user_id=?2 AND code_hash=?3", params![realm, user_id, code_hash])
+            .map(|n| n > 0)
+            .map_err(e)
+    }
+
+    fn set_totp_secret(&self, realm: &str, user_id: &str, secret: &str) -> StoreResult<()> {
+        self.c().execute("UPDATE user_totp SET secret=?3 WHERE realm=?1 AND user_id=?2", params![realm, user_id, secret]).map(|_| ()).map_err(e)
     }
 
     fn save_session(&self, x: &Session) -> StoreResult<()> {
@@ -602,19 +694,9 @@ impl Store for SqliteStore {
 
     fn get_session(&self, token_hash: &str) -> StoreResult<Option<Session>> {
         self.c()
-            .query_row(
-                "SELECT token_hash,realm,user_id,auth_time,expires_at FROM sessions WHERE token_hash=?1",
-                [token_hash],
-                |r| {
-                    Ok(Session {
-                        token_hash: r.get(0)?,
-                        realm: r.get(1)?,
-                        user_id: r.get(2)?,
-                        auth_time: r.get(3)?,
-                        expires_at: r.get(4)?,
-                    })
-                },
-            )
+            .query_row("SELECT token_hash,realm,user_id,auth_time,expires_at FROM sessions WHERE token_hash=?1", [token_hash], |r| {
+                Ok(Session { token_hash: r.get(0)?, realm: r.get(1)?, user_id: r.get(2)?, auth_time: r.get(3)?, expires_at: r.get(4)? })
+            })
             .optional()
             .map_err(e)
     }

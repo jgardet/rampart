@@ -1,7 +1,7 @@
 # Security scanlab
 
 Evidence and small probes for the internal security review run on **2026-12-06** after the login-CSRF,
-`jsonwebtoken`, and browser hardening fixes.
+`jsonwebtoken`, browser hardening, and TOTP second-factor implementation.
 
 This is a scan artifact, not a production deployment example. The realm, users, passwords, client secret, and
 admin token are disposable test values.
@@ -17,7 +17,9 @@ Covered:
 - reflected input escaping and security response headers;
 - ZAP passive and active scan rules reachable from the scan targets;
 - a real Chromium browser end-to-end passkey run: rendered pages, password login, `navigator.credentials.create`,
-  sign-out, `navigator.credentials.get`, and arrival at the registered OIDC client redirect.
+  sign-out, `navigator.credentials.get`, and arrival at the registered OIDC client redirect;
+- a browser-shaped TOTP run: voluntary enrollment, QR/manual-secret rendering, activation, one-time recovery display,
+  authenticator login, replay rejection, and recovery-code replay rejection.
 
 Not covered:
 
@@ -35,6 +37,10 @@ Not covered:
 - `flowprobe.py` / `flowprobe.out` — browser-shaped OIDC flow. It first proves that a CSRF-less password POST is
   refused, then reads the real form/cookie, signs in, redeems the code, checks replay rejection, userinfo,
   refresh rotation, and family revocation after refresh-token reuse.
+- `totpprobe.py` / `totpprobe.out` � browser-shaped TOTP probe. It signs in, extracts the enrollment CSRF token,
+  activates an authenticator against the live session, captures the one-time recovery-code page, verifies that
+  password login stops at the second-factor challenge, rejects wrong and replayed authenticator codes, accepts a
+  fresh code, accepts a recovery code once, and rejects its replay.
 - `browser/browserprobe.mjs` plus `browser/package*.json` — Playwright-core browser probe. It uses Chrome's CDP
   WebAuthn virtual authenticator, so the real browser WebAuthn implementation is exercised without a human touch.
 - `browserprobe.json` — structured passing Chrome 158 browser evidence; the terminal output is not duplicated.
@@ -64,6 +70,12 @@ Manual probes:
 - Cross-origin passkey JSON POST: **403**.
 - Reflected `state` payload remained HTML-escaped; no raw script appeared in the response.
 - HTML/API responses carried `X-Content-Type-Options`, COOP/COEP/CORP, and a restrictive Permissions Policy.
+
+Browser-shaped TOTP probe:
+
+- Enrollment/activation and one-time recovery display succeeded.
+- Wrong and replayed authenticator codes: **401**; fresh authenticator code: **303**.
+- Recovery code accepted once; replayed recovery code: **401**.
 
 Browser-shaped flow probe:
 
@@ -110,7 +122,7 @@ The exact container plumbing is machine-specific, but the scan procedure is:
    ```
 
 2. Run `probe.sh` in a curl-capable container attached to the same network.
-3. Run `flowprobe.py` in a Python container attached to the same network.
+3. Run `flowprobe.py` and `totpprobe.py` in a Python container attached to the same network.
 4. Run `SCANLAB_HOST_PATH=/absolute/path/to/.scanlab ./run-zap.sh` (on Windows/MSYS, use the `/c/...` form).
 5. For the browser probe, run a disposable server with the issuer visible to the browser as localhost
    (`--issuer-base http://localhost:8080`, with the port published if the server is in Docker), then:

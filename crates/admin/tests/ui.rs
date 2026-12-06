@@ -8,7 +8,7 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use http_body_util::BodyExt;
 use rampart_admin::AdminState;
-use rampart_core::model::{RefreshToken, Session};
+use rampart_core::model::{RefreshToken, Session, TotpRecord};
 use rampart_core::spec::{apply, RealmSpec};
 use rampart_core::store::RefreshTake;
 use rampart_core::Store;
@@ -100,8 +100,11 @@ async fn admin_login_with_state(app: &Router, preauth: &str, csrf: &str, token: 
 /// Runs a browser-shaped OIDC password login and returns its status.
 async fn oidc_password_login(app: &Router, username: &str, password: &str) -> StatusCode {
     let auth = [
-        ("response_type", "code"), ("client_id", "web"), ("redirect_uri", "http://localhost:3000/cb"),
-        ("code_challenge", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"), ("code_challenge_method", "S256"),
+        ("response_type", "code"),
+        ("client_id", "web"),
+        ("redirect_uri", "http://localhost:3000/cb"),
+        ("code_challenge", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"),
+        ("code_challenge_method", "S256"),
     ];
     let (s, h, page) = send(app, get(&format!("/realms/demo/protocol/openid-connect/auth?{}", form(&auth)), None)).await;
     assert_eq!(s, StatusCode::OK, "{page}");
@@ -211,7 +214,9 @@ async fn user_management_actions() {
     let (cookie, csrf) = sign_in(&app).await;
 
     // create (password hashed, validation enforced)
-    let create = |u: &str, p: &str| post("/admin/ui/realms/demo/users", &[("csrf", &csrf), ("username", u), ("email", "c@example.com"), ("password", p)], Some(&cookie));
+    let create = |u: &str, p: &str| {
+        post("/admin/ui/realms/demo/users", &[("csrf", &csrf), ("username", u), ("email", "c@example.com"), ("password", p)], Some(&cookie))
+    };
     let (_, h, _) = send(&app, create("carol", "short")).await;
     assert!(h[header::LOCATION].to_str().unwrap().contains("err=short-password"));
     let (_, h, _) = send(&app, create("alice", "long enough pw")).await;
@@ -225,11 +230,20 @@ async fn user_management_actions() {
 
     // seed grants for bob, then disable him: user is off and every grant is gone
     let bob = store.get_user_by_username("demo", "bob").unwrap().unwrap();
-    store.save_session(&Session { token_hash: "sess-bob".into(), realm: "demo".into(), user_id: bob.id.clone(), auth_time: 1, expires_at: i64::MAX }).unwrap();
+    store
+        .save_session(&Session { token_hash: "sess-bob".into(), realm: "demo".into(), user_id: bob.id.clone(), auth_time: 1, expires_at: i64::MAX })
+        .unwrap();
     store
         .save_refresh(&RefreshToken {
-            token_hash: "rt-bob".into(), realm: "demo".into(), client_id: "web".into(), user_id: bob.id.clone(),
-            scope: "openid offline_access".into(), expires_at: i64::MAX, auth_time: 1, family: "f1".into(), sid: None,
+            token_hash: "rt-bob".into(),
+            realm: "demo".into(),
+            client_id: "web".into(),
+            user_id: bob.id.clone(),
+            scope: "openid offline_access".into(),
+            expires_at: i64::MAX,
+            auth_time: 1,
+            family: "f1".into(),
+            sid: None,
         })
         .unwrap();
     let (_, h, _) = send(&app, post(&format!("/admin/ui/realms/demo/users/{}/toggle", bob.id), &[("csrf", &csrf)], Some(&cookie))).await;
@@ -244,7 +258,9 @@ async fn user_management_actions() {
     let pw = format!("/admin/ui/realms/demo/users/{}/password", bob.id);
     let (_, h, _) = send(&app, post(&pw, &[("csrf", &csrf), ("password", "short")], Some(&cookie))).await;
     assert!(h[header::LOCATION].to_str().unwrap().contains("err=short-password"));
-    store.save_session(&Session { token_hash: "sess-bob2".into(), realm: "demo".into(), user_id: bob.id.clone(), auth_time: 1, expires_at: i64::MAX }).unwrap();
+    store
+        .save_session(&Session { token_hash: "sess-bob2".into(), realm: "demo".into(), user_id: bob.id.clone(), auth_time: 1, expires_at: i64::MAX })
+        .unwrap();
     let old_hash = bob.password_hash.clone();
     let (_, h, _) = send(&app, post(&pw, &[("csrf", &csrf), ("password", "a brand new password")], Some(&cookie))).await;
     assert!(h[header::LOCATION].to_str().unwrap().contains("ok=password-set"));
@@ -253,7 +269,9 @@ async fn user_management_actions() {
     assert!(store.get_session("sess-bob2").unwrap().is_none());
 
     // explicit "sign out everywhere"
-    store.save_session(&Session { token_hash: "sess-bob3".into(), realm: "demo".into(), user_id: bob.id.clone(), auth_time: 1, expires_at: i64::MAX }).unwrap();
+    store
+        .save_session(&Session { token_hash: "sess-bob3".into(), realm: "demo".into(), user_id: bob.id.clone(), auth_time: 1, expires_at: i64::MAX })
+        .unwrap();
     let (_, h, _) = send(&app, post(&format!("/admin/ui/realms/demo/users/{}/revoke", bob.id), &[("csrf", &csrf)], Some(&cookie))).await;
     assert!(h[header::LOCATION].to_str().unwrap().contains("ok=grants-revoked"));
     assert!(store.get_session("sess-bob3").unwrap().is_none());
@@ -261,6 +279,70 @@ async fn user_management_actions() {
     // unknown user id
     let (_, h, _) = send(&app, post("/admin/ui/realms/demo/users/nope/toggle", &[("csrf", &csrf)], Some(&cookie))).await;
     assert!(h[header::LOCATION].to_str().unwrap().contains("err=not-found"));
+}
+
+#[tokio::test]
+async fn totp_reset_and_policy_are_visible_in_console_and_api() {
+    let (app, store) = setup();
+    let (cookie, csrf) = sign_in(&app).await;
+    let alice = store.get_user_by_username("demo", "alice").unwrap().unwrap();
+    let rec = TotpRecord {
+        realm: "demo".into(),
+        user_id: alice.id.clone(),
+        secret: "TOTPSECRET".into(),
+        created_at: 1,
+        last_step: None,
+        recovery_count: 1,
+    };
+    store.save_totp(&rec, &[rampart_core::totp::hash_recovery_code("AAAA-BBBB-CCCC")]).unwrap();
+    store
+        .save_session(&Session {
+            token_hash: "sess-alice-totp".into(),
+            realm: "demo".into(),
+            user_id: alice.id.clone(),
+            auth_time: 1,
+            expires_at: i64::MAX,
+        })
+        .unwrap();
+
+    let (_, _, page) = send(&app, get("/admin/ui/realms/demo", Some(&cookie))).await;
+    assert!(page.contains("<span class=\"pill on\">enabled</span>") && page.contains("1 recovery code"), "{page}");
+    let reset = format!("/admin/ui/realms/demo/users/{}/totp-reset", alice.id);
+    let (s, _, _) = send(&app, post(&reset, &[("csrf", "wrong")], Some(&cookie))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(store.get_totp("demo", &alice.id).unwrap().is_some(), "refused reset changes nothing");
+    let (_, h, _) = send(&app, post(&reset, &[("csrf", &csrf)], Some(&cookie))).await;
+    assert!(h[header::LOCATION].to_str().unwrap().contains("ok=totp-reset"));
+    assert!(store.get_totp("demo", &alice.id).unwrap().is_none());
+    assert!(store.get_session("sess-alice-totp").unwrap().is_none(), "reset signs the user out everywhere");
+    let (_, _, audit) = send(&app, get("/admin/ui/realms/demo/audit", Some(&cookie))).await;
+    assert!(audit.contains("user.totp_reset"), "{audit}");
+
+    // The JSON API exposes enrollment state without exposing the secret.
+    let req = |method: Method, path: &str, body: Option<String>| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .body(Body::from(body.unwrap_or_default()))
+            .unwrap()
+    };
+    let (s, _, users) = send(&app, req(Method::GET, "/admin/realms/demo/users", None)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(users.contains("\"totp_enabled\":false") && !users.contains("TOTPSECRET"), "{users}");
+    let (s, _, _) = send(&app, req(Method::DELETE, &format!("/admin/realms/demo/users/{}/totp", alice.id), None)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "a second reset reports that no enrollment exists");
+
+    // Realm policy round-trips through the admin API and is shown in the console.
+    let spec = "realm: demo\nrequire_totp: true\n";
+    let (s, _, changes) = send(&app, req(Method::PUT, "/admin/realms/demo", Some(spec.into()))).await;
+    assert_eq!(s, StatusCode::OK, "{changes}");
+    assert!(changes.contains("require_totp"), "{changes}");
+    let (s, _, realm) = send(&app, req(Method::GET, "/admin/realms/demo", None)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(realm.contains("\"require_totp\":true"), "{realm}");
+    let (_, _, page) = send(&app, get("/admin/ui/realms/demo", Some(&cookie))).await;
+    assert!(page.contains("TOTP required for password logins"), "{page}");
 }
 
 #[tokio::test]
@@ -278,7 +360,8 @@ async fn spec_editor_previews_before_applying() {
     assert!(b.contains("0 to create, 0 to update"), "{b}");
 
     // add a client; preview must not write
-    let edited = format!("{yaml}\n").replace("clients:\n", "clients:\n- client_id: newapp\n  public: true\n  redirect_uris: ['https://new.example.com/cb']\n");
+    let edited =
+        format!("{yaml}\n").replace("clients:\n", "clients:\n- client_id: newapp\n  public: true\n  redirect_uris: ['https://new.example.com/cb']\n");
     let (s, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "plan"), ("yaml", &edited)], Some(&cookie))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert!(b.contains("+ client newapp") && b.contains("Preview only"));
@@ -296,13 +379,16 @@ async fn spec_editor_previews_before_applying() {
     assert!(store.get_client("demo", "svc").unwrap().is_some());
 
     // errors: bad YAML, validation problems (all listed), wrong realm
-    let (s, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "plan"), ("yaml", "realm: demo\nclinets: []")], Some(&cookie))).await;
+    let (s, _, b) =
+        send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "plan"), ("yaml", "realm: demo\nclinets: []")], Some(&cookie)))
+            .await;
     assert!(s == StatusCode::UNPROCESSABLE_ENTITY && b.contains("clinets"));
     let bad = "realm: demo\nclients:\n- client_id: a\n  public: true\n  redirect_uris: ['http://evil.com/cb', 'https://*.x.com/cb']\n";
     let (s, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "apply"), ("yaml", bad)], Some(&cookie))).await;
     assert!(s == StatusCode::UNPROCESSABLE_ENTITY && b.contains("only allowed for localhost") && b.contains("wildcards"));
     assert!(store.get_client("demo", "a").unwrap().is_none());
-    let (s, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "apply"), ("yaml", "realm: other\n")], Some(&cookie))).await;
+    let (s, _, b) =
+        send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "apply"), ("yaml", "realm: other\n")], Some(&cookie))).await;
     assert!(s == StatusCode::UNPROCESSABLE_ENTITY && b.contains("editing &#39;demo&#39;"));
 }
 
@@ -365,7 +451,8 @@ async fn audit_trail_records_logins_and_admin_actions() {
     assert!(b.contains("admin.login"), "admin sign-ins are recorded without a realm");
 
     // same data through the bearer API
-    let req = Request::builder().uri("/admin/realms/demo/audit").header(header::AUTHORIZATION, format!("Bearer {TOKEN}")).body(Body::empty()).unwrap();
+    let req =
+        Request::builder().uri("/admin/realms/demo/audit").header(header::AUTHORIZATION, format!("Bearer {TOKEN}")).body(Body::empty()).unwrap();
     let (s, _, b) = send(&app, req).await;
     assert!(s == StatusCode::OK && b.contains("login.success"));
     let (s, _, _) = send(&app, get("/admin/realms/demo/audit", None)).await;
@@ -377,16 +464,31 @@ async fn deleting_a_user_removes_everything_they_own() {
     let (app, store) = setup();
     let (cookie, csrf) = sign_in(&app).await;
     let bob = store.get_user_by_username("demo", "bob").unwrap().unwrap();
-    store.save_session(&Session { token_hash: "s".into(), realm: "demo".into(), user_id: bob.id.clone(), auth_time: 1, expires_at: i64::MAX }).unwrap();
+    store
+        .save_session(&Session { token_hash: "s".into(), realm: "demo".into(), user_id: bob.id.clone(), auth_time: 1, expires_at: i64::MAX })
+        .unwrap();
     store
         .save_refresh(&RefreshToken {
-            token_hash: "r".into(), realm: "demo".into(), client_id: "web".into(), user_id: bob.id.clone(),
-            scope: "openid offline_access".into(), expires_at: i64::MAX, auth_time: 1, family: "f".into(), sid: None,
+            token_hash: "r".into(),
+            realm: "demo".into(),
+            client_id: "web".into(),
+            user_id: bob.id.clone(),
+            scope: "openid offline_access".into(),
+            expires_at: i64::MAX,
+            auth_time: 1,
+            family: "f".into(),
+            sid: None,
         })
         .unwrap();
     store
         .add_passkey(&rampart_core::model::PasskeyRecord {
-            id: "pk1".into(), realm: "demo".into(), user_id: bob.id.clone(), name: "k".into(), data: "{}".into(), created_at: 1, last_used: None,
+            id: "pk1".into(),
+            realm: "demo".into(),
+            user_id: bob.id.clone(),
+            name: "k".into(),
+            data: "{}".into(),
+            created_at: 1,
+            last_used: None,
         })
         .unwrap();
     let url = format!("/admin/ui/realms/demo/users/{}/delete", bob.id);
@@ -492,7 +594,9 @@ fn setup_social(master: &rampart_core::keyring::MasterKey) -> (Router, Arc<rampa
     let store = Arc::new(rampart_store::SqliteStore::open(":memory:").unwrap());
     apply(store.as_ref(), &RealmSpec::from_yaml(SPEC).unwrap(), false).unwrap();
     let admin = rampart_admin::router(Arc::new(
-        AdminState::new(store.clone(), TOKEN.into(), false, false).with_master_key(Some(master.clone())).with_issuer_base("https://id.example.com/".into()),
+        AdminState::new(store.clone(), TOKEN.into(), false, false)
+            .with_master_key(Some(master.clone()))
+            .with_issuer_base("https://id.example.com/".into()),
     ));
     (admin, store)
 }
@@ -501,7 +605,13 @@ fn link(store: &rampart_store::SqliteStore, user: &str, alias: &str, subject: &s
     let u = store.get_user_by_username("demo", user).unwrap().unwrap();
     assert!(store
         .link_identity(&rampart_core::model::FederatedIdentity {
-            realm: "demo".into(), alias: alias.into(), subject: subject.into(), user_id: u.id.clone(), email: None, created_at: 1, last_login: None,
+            realm: "demo".into(),
+            alias: alias.into(),
+            subject: subject.into(),
+            user_id: u.id.clone(),
+            email: None,
+            created_at: 1,
+            last_login: None,
         })
         .unwrap());
     u.id
@@ -515,7 +625,9 @@ async fn identity_providers_are_planned_sealed_listed_and_unlinkable() {
 
     let (_, _, b) = send(&app, get("/admin/ui/realms/demo/spec", Some(&cookie))).await;
     let yaml = between(&b, "aria-label=\"Realm spec\">", "</textarea>").replace("&quot;", "\"").replace("&#39;", "'");
-    let edited = format!("{yaml}\nidentity_providers:\n- alias: google\n  kind: google\n  client_id: g-client\n  client_secret: g-secret\n  auto_create: true\n");
+    let edited = format!(
+        "{yaml}\nidentity_providers:\n- alias: google\n  kind: google\n  client_id: g-client\n  client_secret: g-secret\n  auto_create: true\n"
+    );
 
     // preview writes nothing
     let (s, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "plan"), ("yaml", &edited)], Some(&cookie))).await;
@@ -539,7 +651,11 @@ async fn identity_providers_are_planned_sealed_listed_and_unlinkable() {
     let keep = edited.replace("  client_secret: g-secret\n", "");
     let (_, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "plan"), ("yaml", &keep)], Some(&cookie))).await;
     assert!(b.contains("= identity_provider google"), "{b}");
-    let (_, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "plan"), ("yaml", &edited.replace("g-secret", "rotated"))], Some(&cookie))).await;
+    let (_, _, b) = send(
+        &app,
+        post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "plan"), ("yaml", &edited.replace("g-secret", "rotated"))], Some(&cookie)),
+    )
+    .await;
     assert!(b.contains("~ identity_provider google") && b.contains("client_secret"), "{b}");
 
     // dropping the provider from the file keeps it (apply never deletes)
@@ -591,8 +707,15 @@ identity_providers:
     let (s, _, b) = send(&app, post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "apply"), ("yaml", bad)], Some(&cookie))).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     for needle in [
-        "alias must be", "is not supported (use google, microsoft or oidc)", "takes no issuer or tenant", "https issuer URL",
-        "allowed_domains is not supported for microsoft", "tenant must be common", "must be a lowercase domain", "client_id is required", "defined twice",
+        "alias must be",
+        "is not supported (use google, microsoft or oidc)",
+        "takes no issuer or tenant",
+        "https issuer URL",
+        "allowed_domains is not supported for microsoft",
+        "tenant must be common",
+        "must be a lowercase domain",
+        "client_id is required",
+        "defined twice",
     ] {
         assert!(b.contains(needle), "missing `{needle}` in:\n{b}");
     }
@@ -601,7 +724,11 @@ identity_providers:
     // a new provider needs its secret
     let (s, _, b) = send(
         &app,
-        post("/admin/ui/realms/demo/spec", &[("csrf", &csrf), ("action", "apply"), ("yaml", "realm: demo\nidentity_providers:\n- {alias: g, kind: google, client_id: x}\n")], Some(&cookie)),
+        post(
+            "/admin/ui/realms/demo/spec",
+            &[("csrf", &csrf), ("action", "apply"), ("yaml", "realm: demo\nidentity_providers:\n- {alias: g, kind: google, client_id: x}\n")],
+            Some(&cookie),
+        ),
     )
     .await;
     assert!(s == StatusCode::UNPROCESSABLE_ENTITY && b.contains("client_secret is required"), "{b}");

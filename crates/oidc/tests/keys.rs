@@ -208,3 +208,23 @@ async fn unknown_clients_count_against_the_address() {
     let (s, _, _) = send(&app, form_post(&format!("{BASE}/token"), &basic("svc", "svc-secret"), "grant_type=client_credentials")).await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "a spraying address is locked out for every client");
 }
+
+#[test]
+fn plaintext_totp_secrets_are_sealed_and_checked_with_user_binding() {
+    use rampart_core::model::TotpRecord;
+    let store = store();
+    let rec =
+        TotpRecord { realm: "demo".into(), user_id: "u1".into(), secret: "TOTPSECRET".into(), created_at: 1, last_step: None, recovery_count: 1 };
+    store.save_totp(&rec, &["h".into()]).unwrap();
+    assert_eq!(keyring::count_plaintext(store.as_ref()).unwrap(), 1);
+
+    let master = MasterKey::from_base64(&MasterKey::generate()).unwrap();
+    assert_eq!(keyring::encrypt_all(store.as_ref(), &master).unwrap(), 1);
+    assert_eq!(keyring::count_plaintext(store.as_ref()).unwrap(), 0);
+    let stored = store.get_totp("demo", "u1").unwrap().unwrap().secret;
+    assert!(stored.starts_with("enc:v1:") && !stored.contains("TOTPSECRET"));
+    keyring::check_all(store.as_ref(), Some(&master)).unwrap();
+    assert!(keyring::open(Some(&master), &keyring::totp_aad("demo", "u2"), &stored).is_err(), "ciphertext is bound to the user");
+    let other = MasterKey::from_base64(&MasterKey::generate()).unwrap();
+    assert!(keyring::check_all(store.as_ref(), Some(&other)).is_err());
+}

@@ -15,6 +15,8 @@ fn opens_v02_database_and_adds_columns() {
                expires_at INTEGER NOT NULL, auth_time INTEGER NOT NULL);
              CREATE TABLE refresh_tokens(token_hash TEXT PRIMARY KEY, realm TEXT NOT NULL, client_id TEXT NOT NULL, user_id TEXT NOT NULL,
                scope TEXT NOT NULL, expires_at INTEGER NOT NULL, auth_time INTEGER NOT NULL);
+             CREATE TABLE realms(name TEXT PRIMARY KEY, display_name TEXT NOT NULL, access_ttl INTEGER NOT NULL, refresh_ttl INTEGER NOT NULL);
+             INSERT INTO realms VALUES('r','Realm',300,2592000);
              INSERT INTO refresh_tokens VALUES('old-hash','r','c','u','openid',9999999999,1);",
         )
         .unwrap();
@@ -26,6 +28,7 @@ fn opens_v02_database_and_adds_columns() {
     }
     assert!(matches!(store.take_refresh("old-hash").unwrap(), RefreshTake::Reused(_)));
     assert!(matches!(store.take_refresh("nope").unwrap(), RefreshTake::Unknown));
+    assert!(!store.get_realm("r").unwrap().unwrap().require_totp, "existing realms keep TOTP opt-in");
     // reopening is idempotent
     SqliteStore::open(path.to_str().unwrap()).unwrap();
     let _ = std::fs::remove_file(&path);
@@ -37,7 +40,10 @@ fn legacy_signing_keys_become_the_active_key() {
     let _ = std::fs::remove_file(&path);
     {
         let c = rusqlite::Connection::open(&path).unwrap();
-        c.execute_batch("CREATE TABLE signing_keys(realm TEXT PRIMARY KEY, pem TEXT NOT NULL); INSERT INTO signing_keys VALUES('demo','LEGACY-PEM');").unwrap();
+        c.execute_batch(
+            "CREATE TABLE signing_keys(realm TEXT PRIMARY KEY, pem TEXT NOT NULL); INSERT INTO signing_keys VALUES('demo','LEGACY-PEM');",
+        )
+        .unwrap();
     }
     let store = SqliteStore::open(path.to_str().unwrap()).unwrap();
     let keys = store.list_keys("demo").unwrap();

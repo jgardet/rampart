@@ -4,8 +4,15 @@ Planned, not implemented. Items are grouped, roughly in the order they should be
 
 ## Security (before any production use)
 
-1. **TOTP** with recovery codes; policy to require a second factor for password logins.
-2. **Shared state for multiple instances**: move throttle counters, WebAuthn challenges and console sessions into the database.
+1. ~~**TOTP** with recovery codes; policy to require a second factor for password logins~~ **done**
+   - [x] TOTP secret generation, RFC 6238 verification, recovery-code generation/hashing
+   - [x] SQLite storage, migrations, sealing at rest, deletion/reset behavior
+   - [x] Account-page enrollment, disable flow, and one-time recovery-code display
+   - [x] Password-login enforcement for OIDC, account, and social-account linking flows
+   - [x] Realm policy in specs/exports/admin API and administrator reset
+   - [x] Regression tests and documentation
+   - [x] Scanlab alignment
+2. **Shared state for multiple instances**: move throttle counters, WebAuthn challenges, pending TOTP tickets and console sessions into the database.
 3. Configurable password policy and breached-password check.
 4. Master-key rotation (re-seal under a new key), KMS/HSM-backed sealing, and an emergency rotation that unpublishes the old key at once.
 5. Audit-flood protection (aggregate repeated failures instead of one row each) and configurable retention.
@@ -39,5 +46,5 @@ Planned, not implemented. Items are grouped, roughly in the order they should be
 ## Quality
 
 26. Run the OpenID conformance suite and fix what it finds.
-27. Browser end-to-end tests of the passkey flow (for example Playwright with a virtual authenticator).
+27. ~~Browser end-to-end tests of the passkey flow~~ **done** (`.scanlab/browserprobe.json`).
 28. CI pipeline, load and soak tests, release builds for more platforms.

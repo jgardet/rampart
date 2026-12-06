@@ -84,6 +84,21 @@ pub trait Store: Send + Sync {
     /// Case-insensitive; e-mail addresses are not unique, so this can return several users.
     fn find_users_by_email(&self, realm: &str, email: &str) -> StoreResult<Vec<User>>;
 
+    /// Creates a TOTP enrollment and its recovery-code hashes atomically. False means the user is
+    /// already enrolled; unlike `save_totp`, this never replaces an existing authenticator.
+    fn create_totp(&self, rec: &TotpRecord, recovery_hashes: &[String]) -> StoreResult<bool>;
+    /// Replaces a user's TOTP enrollment and all recovery-code hashes atomically.
+    fn save_totp(&self, rec: &TotpRecord, recovery_hashes: &[String]) -> StoreResult<()>;
+    fn get_totp(&self, realm: &str, user_id: &str) -> StoreResult<Option<TotpRecord>>;
+    fn list_totp(&self, realm: &str) -> StoreResult<Vec<TotpRecord>>;
+    /// Deletes the authenticator secret and every recovery code. Returns whether a TOTP record existed.
+    fn delete_totp(&self, realm: &str, user_id: &str) -> StoreResult<bool>;
+    /// Atomically records `step` when it is newer than the stored one; false means replay.
+    fn mark_totp_step(&self, realm: &str, user_id: &str, step: i64) -> StoreResult<bool>;
+    /// Atomically consumes a recovery-code hash. False means unknown or already used.
+    fn consume_totp_recovery(&self, realm: &str, user_id: &str, code_hash: &str) -> StoreResult<bool>;
+    fn set_totp_secret(&self, realm: &str, user_id: &str, secret: &str) -> StoreResult<()>;
+
     fn save_session(&self, s: &Session) -> StoreResult<()>;
     fn get_session(&self, token_hash: &str) -> StoreResult<Option<Session>>;
     fn delete_session(&self, token_hash: &str) -> StoreResult<()>;

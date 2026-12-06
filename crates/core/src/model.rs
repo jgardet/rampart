@@ -4,6 +4,9 @@ pub struct Realm {
     pub display_name: String,
     pub access_token_ttl_secs: i64,
     pub refresh_token_ttl_secs: i64,
+    /// Password logins must be completed with a TOTP (or one of its recovery codes).
+    /// Passkeys and federated sign-ins are independent strong authentication and are exempt.
+    pub require_totp: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +71,19 @@ pub struct PasskeyRecord {
     pub data: String,
     pub created_at: i64,
     pub last_used: Option<i64>,
+}
+
+/// TOTP enrollment of a user. `secret` is plaintext or `enc:v1:...` when sealed with the master key.
+/// Only recovery-code hashes are stored; `recovery_count` is a display/admin convenience.
+#[derive(Debug, Clone)]
+pub struct TotpRecord {
+    pub realm: String,
+    pub user_id: String,
+    pub secret: String,
+    pub created_at: i64,
+    /// Newest accepted authenticator time step; prevents replay of a code within the acceptance window.
+    pub last_step: Option<i64>,
+    pub recovery_count: usize,
 }
 
 #[derive(Debug, Clone)]

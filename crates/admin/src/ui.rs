@@ -9,8 +9,7 @@ use axum::{
     Extension, Form, Router,
 };
 use rampart_core::{
-    audit, crypto, csrf as csrf_tokens,
-    keyring,
+    audit, crypto, csrf as csrf_tokens, keyring,
     model::*,
     spec::{self, Action, Change, RealmSpec, SpecError},
 };
@@ -83,6 +82,7 @@ pub(crate) fn routes() -> Router<Shared> {
         .route("/admin/ui/realms/:realm/users/:id/toggle", post(user_toggle))
         .route("/admin/ui/realms/:realm/users/:id/password", post(user_password))
         .route("/admin/ui/realms/:realm/users/:id/revoke", post(user_revoke))
+        .route("/admin/ui/realms/:realm/users/:id/totp-reset", post(user_totp_reset))
         .route("/admin/ui/realms/:realm/users/:id/unlink/:alias", post(user_unlink))
         .route("/admin/ui/realms/:realm/users/:id/delete", get(user_delete_page).post(user_delete))
         .route("/admin/ui/realms/:realm/clients/:cid/rotate", post(client_rotate))
@@ -103,10 +103,7 @@ fn html(status: StatusCode, body: String) -> Response {
         body,
     )
         .into_response();
-    let csp = format!(
-        "default-src 'none'; style-src '{}'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-        rampart_web::STYLE_CSP_HASH
-    );
+    let csp = format!("default-src 'none'; style-src '{}'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'", rampart_web::STYLE_CSP_HASH);
     r.headers_mut().insert(header::CONTENT_SECURITY_POLICY, csp.parse().expect("valid CSP"));
     r
 }
@@ -121,7 +118,10 @@ fn internal<E: std::fmt::Display>(e: E) -> Response {
 }
 
 fn not_found(what: &str) -> Response {
-    html(StatusCode::NOT_FOUND, page_wide("Not found", &format!("<h1>Not found</h1><p class=\"sub\">{}</p><p><a href=\"/admin/ui\">Back to realms</a></p>", esc(what))))
+    html(
+        StatusCode::NOT_FOUND,
+        page_wide("Not found", &format!("<h1>Not found</h1><p class=\"sub\">{}</p><p><a href=\"/admin/ui\">Back to realms</a></p>", esc(what))),
+    )
 }
 
 /// Session gate for GET pages: unauthenticated visitors are sent to the sign-in page.
@@ -135,7 +135,13 @@ fn check(st: &AdminState, h: &HeaderMap, form_csrf: &str) -> Result<String, Resp
     if crypto::ct_eq(&csrf, form_csrf) {
         Ok(csrf)
     } else {
-        Err(html(StatusCode::FORBIDDEN, page("Refused", "<h1>Request refused</h1><p class=\"sub\">The form token is missing or stale. Go back, reload the page and try again.</p>")))
+        Err(html(
+            StatusCode::FORBIDDEN,
+            page(
+                "Refused",
+                "<h1>Request refused</h1><p class=\"sub\">The form token is missing or stale. Go back, reload the page and try again.</p>",
+            ),
+        ))
     }
 }
 
@@ -177,7 +183,13 @@ fn attach_cookie(r: &mut Response, set: Option<&str>) {
 }
 
 fn preauth_refused() -> Response {
-    html(StatusCode::FORBIDDEN, page("Refused", r#"<h1>Request refused</h1><p class="sub">The sign-in form is missing, stale or expired. Reload the page and try again.</p>"#))
+    html(
+        StatusCode::FORBIDDEN,
+        page(
+            "Refused",
+            r#"<h1>Request refused</h1><p class="sub">The sign-in form is missing, stale or expired. Reload the page and try again.</p>"#,
+        ),
+    )
 }
 
 fn layout(csrf: &str, title: &str, inner: &str) -> String {
@@ -208,6 +220,7 @@ fn flash(q: &Flash) -> String {
         Some("user-disabled") => Some("User disabled and signed out everywhere."),
         Some("password-set") => Some("Password changed; the user was signed out everywhere."),
         Some("grants-revoked") => Some("All sessions and tokens of the user were revoked."),
+        Some("totp-reset") => Some("Authenticator and recovery codes reset; the user was signed out everywhere."),
         Some("user-deleted") => Some("User deleted."),
         Some("identity-unlinked") => Some("Social sign-in unlinked from the account."),
         Some("key-rotated") => Some("Signing key rotated. The previous key stays published until the tokens it signed have expired."),
@@ -283,7 +296,12 @@ async fn login(State(st): State<Shared>, headers: HeaderMap, Extension(ip): Exte
     let key = format!("admin:ip:{}", ip.0);
     if let Some(secs) = st.limiter.blocked(&key, LOGIN_MAX_FAILS, now) {
         let mins = (secs + 59) / 60;
-        return login_response(&st, &headers, Some(&format!("Too many failed attempts. Try again in {mins} minute(s).")), StatusCode::TOO_MANY_REQUESTS);
+        return login_response(
+            &st,
+            &headers,
+            Some(&format!("Too many failed attempts. Try again in {mins} minute(s).")),
+            StatusCode::TOO_MANY_REQUESTS,
+        );
     }
     if !st.token.is_empty() && crypto::ct_eq(f.token.trim(), &st.token) {
         st.limiter.clear(&key);
@@ -321,7 +339,9 @@ async fn logout(State(st): State<Shared>, headers: HeaderMap, Form(f): Form<Csrf
 // ------------------------------------------------------------------ dashboard
 
 async fn index(State(st): State<Shared>, headers: HeaderMap, Query(q): Query<Flash>) -> Response {
-    let Some(csrf) = st.session_csrf(&headers) else { return login_response(&st, &headers, None, StatusCode::OK) };
+    let Some(csrf) = st.session_csrf(&headers) else {
+        return login_response(&st, &headers, None, StatusCode::OK);
+    };
     let realms = match st.store.list_realms() {
         Ok(r) => r,
         Err(e) => return internal(e),
@@ -405,7 +425,11 @@ async fn realm_page(State(st): State<Shared>, Path(realm): Path<String>, headers
     let r = esc(&realm);
     let mut crow = String::new();
     for c in &clients {
-        let uris = if c.redirect_uris.is_empty() { "<small>none</small>".to_string() } else { c.redirect_uris.iter().map(|u| esc(u)).collect::<Vec<_>>().join("<br>") };
+        let uris = if c.redirect_uris.is_empty() {
+            "<small>none</small>".to_string()
+        } else {
+            c.redirect_uris.iter().map(|u| esc(u)).collect::<Vec<_>>().join("<br>")
+        };
         let action = if c.public {
             "<small>no secret</small>".to_string()
         } else {
@@ -429,6 +453,7 @@ async fn realm_page(State(st): State<Shared>, Path(realm): Path<String>, headers
     let mut urow = String::new();
     for u in users.iter().take(200) {
         let keys = st.store.list_passkeys(&realm, &u.id).map(|k| k.len()).unwrap_or(0);
+        let totp = st.store.get_totp(&realm, &u.id).unwrap_or(None);
         let base = format!("/admin/ui/realms/{r}/users/{}", esc(&u.id));
         let linked: String = st
             .store
@@ -444,8 +469,17 @@ async fn realm_page(State(st): State<Shared>, Path(realm): Path<String>, headers
             })
             .collect::<Vec<_>>()
             .join("<br>");
+        let totp_cell = match &totp {
+            Some(t) => format!(
+                "<span class=\"pill on\">enabled</span><br><small>{} recovery code{}</small><form class=\"inline\" method=\"post\" action=\"{base}/totp-reset\">{}<button class=\"link\" type=\"submit\">reset</button></form>",
+                t.recovery_count,
+                if t.recovery_count == 1 { "" } else { "s" },
+                hidden(&csrf)
+            ),
+            None => "<small>not enrolled</small>".to_string(),
+        };
         urow.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td><span class=\"pill {}\">{}</span></td><td>{keys}</td><td>{linked}</td><td>\
+            "<tr><td>{}</td><td>{}</td><td><span class=\"pill {}\">{}</span></td><td>{keys}</td><td>{totp_cell}</td><td>{linked}</td><td>\
 <form class=\"inline\" method=\"post\" action=\"{base}/toggle\">{c}<button class=\"sm secondary\" type=\"submit\">{}</button></form> \
 <form class=\"inline\" method=\"post\" action=\"{base}/revoke\">{c}<button class=\"sm secondary\" type=\"submit\">Sign out everywhere</button></form> \
 <a href=\"{base}/delete\">Delete…</a>\
@@ -462,12 +496,12 @@ async fn realm_page(State(st): State<Shared>, Path(realm): Path<String>, headers
         "<p class=\"sub\">No users yet.</p>".to_string()
     } else {
         format!(
-            "<table><tr><th>User</th><th>Email</th><th>Status</th><th>Passkeys</th><th>Linked sign-ins</th><th>Actions</th></tr>{urow}</table>{}",
+            "<table><tr><th>User</th><th>Email</th><th>Status</th><th>Passkeys</th><th>TOTP</th><th>Linked sign-ins</th><th>Actions</th></tr>{urow}</table>{}",
             if users.len() > 200 { format!("<p class=\"sub\">Showing 200 of {} users.</p>", users.len()) } else { String::new() }
         )
     };
     let inner = format!(
-        "<h1>{}</h1><p class=\"sub\">{r} · <a href=\"/realms/{r}/.well-known/openid-configuration\">OIDC discovery</a> · access token {}s · refresh token {}s</p>{}{}\
+        "<h1>{}</h1><p class=\"sub\">{r} · <a href=\"/realms/{r}/.well-known/openid-configuration\">OIDC discovery</a> · access token {}s · refresh token {}s{}</p>{}{}\
 <h2>Clients</h2>{ctable}<h2>Users</h2>{utable}<h2>Add user</h2>\
 <form method=\"post\" action=\"/admin/ui/realms/{r}/users\">{}<div class=\"row\">\
 <div><label for=\"nu\">Username</label><input id=\"nu\" name=\"username\" required autocapitalize=\"none\"></div>\
@@ -477,6 +511,7 @@ async fn realm_page(State(st): State<Shared>, Path(realm): Path<String>, headers
         esc(&rl.display_name),
         rl.access_token_ttl_secs,
         rl.refresh_token_ttl_secs,
+        if rl.require_totp { " · TOTP required for password logins" } else { "" },
         tabs(&realm, "overview"),
         flash(&q),
         hidden(&csrf)
@@ -519,7 +554,9 @@ fn keys_section(st: &AdminState, rl: &Realm, csrf: &str) -> String {
     for k in &keys {
         let status = match k.retired_at {
             None => "active (signs new tokens)".to_string(),
-            Some(t) if now < t + grace => format!("retired, still published until {} UTC", ymdhms(t + grace)),
+            Some(t) if now < t + grace => {
+                format!("retired, still published until {} UTC", ymdhms(t + grace))
+            }
             Some(_) => "retired, no longer published".to_string(),
         };
         rows.push_str(&format!(
@@ -636,7 +673,12 @@ struct PasswordForm {
     password: String,
 }
 
-async fn user_password(State(st): State<Shared>, Path((realm, id)): Path<(String, String)>, headers: HeaderMap, Form(f): Form<PasswordForm>) -> Response {
+async fn user_password(
+    State(st): State<Shared>,
+    Path((realm, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Form(f): Form<PasswordForm>,
+) -> Response {
     if let Err(r) = check(&st, &headers, &f.csrf) {
         return r;
     }
@@ -659,7 +701,12 @@ async fn user_password(State(st): State<Shared>, Path((realm, id)): Path<(String
     back(&realm, "ok=password-set")
 }
 
-async fn user_unlink(State(st): State<Shared>, Path((realm, id, alias)): Path<(String, String, String)>, headers: HeaderMap, Form(f): Form<CsrfForm>) -> Response {
+async fn user_unlink(
+    State(st): State<Shared>,
+    Path((realm, id, alias)): Path<(String, String, String)>,
+    headers: HeaderMap,
+    Form(f): Form<CsrfForm>,
+) -> Response {
     if let Err(r) = check(&st, &headers, &f.csrf) {
         return r;
     }
@@ -675,6 +722,31 @@ async fn user_unlink(State(st): State<Shared>, Path((realm, id, alias)): Path<(S
         Ok(false) => back(&realm, "err=not-found"),
         Err(e) => internal(e),
     }
+}
+
+async fn user_totp_reset(
+    State(st): State<Shared>,
+    Path((realm, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Form(f): Form<CsrfForm>,
+) -> Response {
+    if let Err(r) = check(&st, &headers, &f.csrf) {
+        return r;
+    }
+    let u = match load_user(&st, &realm, &id) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    match st.store.delete_totp(&realm, &u.id) {
+        Ok(true) => {}
+        Ok(false) => return back(&realm, "err=not-found"),
+        Err(e) => return internal(e),
+    }
+    if let Err(e) = st.store.revoke_user_grants(&realm, &u.id) {
+        return internal(e);
+    }
+    audit::log(st.store.as_ref(), Some(&realm), "admin", "user.totp_reset", &u.username);
+    back(&realm, "ok=totp-reset")
 }
 
 async fn user_revoke(State(st): State<Shared>, Path((realm, id)): Path<(String, String)>, headers: HeaderMap, Form(f): Form<CsrfForm>) -> Response {
@@ -751,7 +823,12 @@ async fn key_rotate(State(st): State<Shared>, Path(realm): Path<String>, headers
     back(&realm, "ok=key-rotated")
 }
 
-async fn client_rotate(State(st): State<Shared>, Path((realm, cid)): Path<(String, String)>, headers: HeaderMap, Form(f): Form<CsrfForm>) -> Response {
+async fn client_rotate(
+    State(st): State<Shared>,
+    Path((realm, cid)): Path<(String, String)>,
+    headers: HeaderMap,
+    Form(f): Form<CsrfForm>,
+) -> Response {
     let csrf = match check(&st, &headers, &f.csrf) {
         Ok(c) => c,
         Err(r) => return r,
@@ -802,7 +879,11 @@ fn plan_html(changes: &[Change], orphans: &[String], applied: bool) -> String {
             Action::Update => "~",
             Action::Unchanged => "=",
         };
-        s.push_str(&format!("<li>{sym} {}{}</li>", esc(&c.resource), if c.detail.is_empty() { String::new() } else { format!("  ({})", esc(&c.detail)) }));
+        s.push_str(&format!(
+            "<li>{sym} {}{}</li>",
+            esc(&c.resource),
+            if c.detail.is_empty() { String::new() } else { format!("  ({})", esc(&c.detail)) }
+        ));
     }
     s.push_str(&format!("</ul><p>{} to create, {} to update, {} unchanged.</p>", n(Action::Create), n(Action::Update), n(Action::Unchanged)));
     if !orphans.is_empty() {
@@ -858,7 +939,11 @@ async fn spec_post(State(st): State<Shared>, Path(realm): Path<String>, headers:
     let err_box = |msg: &str| {
         html(
             StatusCode::UNPROCESSABLE_ENTITY,
-            layout(&csrf, "Spec", &spec_view(&csrf, &realm, &f.yaml, &format!("<div class=\"err\" role=\"alert\"><pre class=\"prewrap\">{}</pre></div>", esc(msg)))),
+            layout(
+                &csrf,
+                "Spec",
+                &spec_view(&csrf, &realm, &f.yaml, &format!("<div class=\"err\" role=\"alert\"><pre class=\"prewrap\">{}</pre></div>", esc(msg))),
+            ),
         )
     };
     let spec = match RealmSpec::from_yaml(&f.yaml) {
@@ -882,7 +967,8 @@ async fn spec_post(State(st): State<Shared>, Path(realm): Path<String>, headers:
         Err(e) => return internal(e),
     };
     // things present in the realm that the file does not mention
-    let (fc, fu): (HashSet<_>, HashSet<_>) = (spec.clients.iter().map(|c| c.client_id.clone()).collect(), spec.users.iter().map(|u| u.username.clone()).collect());
+    let (fc, fu): (HashSet<_>, HashSet<_>) =
+        (spec.clients.iter().map(|c| c.client_id.clone()).collect(), spec.users.iter().map(|u| u.username.clone()).collect());
     let mut orphans: Vec<String> = current.clients.iter().filter(|c| !fc.contains(&c.client_id)).map(|c| format!("client {}", c.client_id)).collect();
     let fi: HashSet<_> = spec.identity_providers.iter().map(|p| p.alias.clone()).collect();
     orphans.extend(current.identity_providers.iter().filter(|p| !fi.contains(&p.alias)).map(|p| format!("identity provider {}", p.alias)));
@@ -902,7 +988,8 @@ fn audit_table(events: &[AuditEvent], show_realm: bool) -> String {
     if events.is_empty() {
         return "<p class=\"sub\">Nothing recorded yet.</p>".into();
     }
-    let mut s = format!("<table><tr><th>Time (UTC)</th>{}<th>Actor</th><th>Event</th><th>Detail</th></tr>", if show_realm { "<th>Realm</th>" } else { "" });
+    let mut s =
+        format!("<table><tr><th>Time (UTC)</th>{}<th>Actor</th><th>Event</th><th>Detail</th></tr>", if show_realm { "<th>Realm</th>" } else { "" });
     for e in events {
         s.push_str(&format!(
             "<tr><td>{}</td>{}<td>{}</td><td>{}</td><td>{}</td></tr>",
@@ -926,7 +1013,9 @@ async fn audit_realm(State(st): State<Shared>, Path(realm): Path<String>, header
         return r;
     }
     match st.store.list_audit(Some(&realm), 200) {
-        Ok(ev) => html(StatusCode::OK, layout(&csrf, "Audit log", &format!("<h1>{}</h1>{}{}", esc(&realm), tabs(&realm, "audit"), audit_table(&ev, false)))),
+        Ok(ev) => {
+            html(StatusCode::OK, layout(&csrf, "Audit log", &format!("<h1>{}</h1>{}{}", esc(&realm), tabs(&realm, "audit"), audit_table(&ev, false))))
+        }
         Err(e) => internal(e),
     }
 }

@@ -66,8 +66,7 @@ pub(crate) fn html(status: StatusCode, body: String) -> Response {
 }
 
 fn see_other(loc: &str) -> Response {
-    (StatusCode::SEE_OTHER, [(header::LOCATION, loc.to_string()), (header::CACHE_CONTROL, "no-store".to_string())])
-        .into_response()
+    (StatusCode::SEE_OTHER, [(header::LOCATION, loc.to_string()), (header::CACHE_CONTROL, "no-store".to_string())]).into_response()
 }
 
 fn redirect_with(base: &str, iss: &str, state: Option<&str>, pairs: &[(&str, &str)]) -> Response {
@@ -112,9 +111,7 @@ pub(crate) fn validate(st: &Shared, realm: &str, p: &AuthParams) -> Result<(Real
         return Err(bad_request("redirect_uri is missing."));
     };
     if !client.redirect_uris.iter().any(|u| u == ru) {
-        return Err(bad_request(
-            "This redirect_uri is not registered for the application. An admin must add it to the client's redirect_uris.",
-        ));
+        return Err(bad_request("This redirect_uri is not registered for the application. An admin must add it to the client's redirect_uris."));
     }
     let iss = st.issuer(realm);
     let fail = |err: &str, desc: &str| redirect_with(ru, &iss, p.state.as_deref(), &[("error", err), ("error_description", desc)]);
@@ -127,25 +124,8 @@ pub(crate) fn validate(st: &Shared, realm: &str, p: &AuthParams) -> Result<(Real
         (None, _) => return Err(fail("invalid_request", "PKCE is required: send code_challenge with method S256")),
         _ => return Err(fail("invalid_request", "code_challenge must be a 43-char S256 challenge")),
     };
-    let scope = p
-        .scope
-        .as_deref()
-        .unwrap_or("openid")
-        .split_whitespace()
-        .filter(|s| SUPPORTED_SCOPES.contains(s))
-        .collect::<Vec<_>>()
-        .join(" ");
-    Ok((
-        rl,
-        Valid {
-            client,
-            redirect_uri: ru.to_string(),
-            scope,
-            state: p.state.clone(),
-            nonce: p.nonce.clone(),
-            challenge,
-        },
-    ))
+    let scope = p.scope.as_deref().unwrap_or("openid").split_whitespace().filter(|s| SUPPORTED_SCOPES.contains(s)).collect::<Vec<_>>().join(" ");
+    Ok((rl, Valid { client, redirect_uri: ru.to_string(), scope, state: p.state.clone(), nonce: p.nonce.clone(), challenge }))
 }
 
 fn hidden(p: &AuthParams) -> Vec<(&'static str, String)> {
@@ -176,12 +156,23 @@ fn csrf_context(p: &AuthParams) -> String {
     out
 }
 
-fn login_page_response(st: &Shared, rl: &Realm, p: &AuthParams, headers: &HeaderMap, error: Option<&str>, username: &str, status: StatusCode) -> Response {
+fn login_page_response(
+    st: &Shared,
+    rl: &Realm,
+    p: &AuthParams,
+    headers: &HeaderMap,
+    error: Option<&str>,
+    username: &str,
+    status: StatusCode,
+) -> Response {
     let issued = csrf::issue(st, headers, &rl.name, csrf::OIDC_LOGIN, &csrf_context(p));
     let mut h = hidden(p);
     h.push(("csrf", issued.token.clone()));
     let social = social_links(st, &rl.name, p);
-    let mut r = html(status, login_page(&LoginView { realm_name: &rl.display_name, realm_slug: Some(&rl.name), error, username, hidden: &h, social: &social }));
+    let mut r = html(
+        status,
+        login_page(&LoginView { realm_name: &rl.display_name, realm_slug: Some(&rl.name), error, username, hidden: &h, social: &social }),
+    );
     csrf::attach_cookie(&mut r, &issued);
     r
 }
@@ -209,8 +200,12 @@ fn set_cookie(st: &Shared, realm: &str, value: &str, max_age: i64) -> String {
 
 /// The signed-in user for this browser, if the SSO cookie maps to a live session.
 pub(crate) fn current_session(st: &Shared, realm: &str, h: &HeaderMap) -> Result<Option<(User, Session)>, Response> {
-    let Some(tok) = cookie_value(h, SSO_COOKIE) else { return Ok(None) };
-    let Some(sess) = st.store.get_session(&crypto::sha256_b64(tok)).map_err(internal)? else { return Ok(None) };
+    let Some(tok) = cookie_value(h, SSO_COOKIE) else {
+        return Ok(None);
+    };
+    let Some(sess) = st.store.get_session(&crypto::sha256_b64(tok)).map_err(internal)? else {
+        return Ok(None);
+    };
     if sess.realm != realm || sess.expires_at < crypto::now() {
         return Ok(None);
     }
@@ -266,14 +261,14 @@ pub async fn show(State(st): State<Shared>, Path(realm): Path<String>, headers: 
 }
 
 pub(crate) async fn verify_pw(password: String, hash: Option<String>) -> bool {
-    tokio::task::spawn_blocking(move || crypto::verify_password_or_dummy(&password, hash.as_deref()))
-        .await
-        .unwrap_or(false)
+    tokio::task::spawn_blocking(move || crypto::verify_password_or_dummy(&password, hash.as_deref())).await.unwrap_or(false)
 }
 
 /// "Continue with ..." buttons for the realm's identity providers, carrying the authorization request along.
 fn social_links(st: &Shared, realm: &str, p: &AuthParams) -> Vec<(String, String)> {
-    let Ok(idps) = st.store.list_idps(realm) else { return vec![] };
+    let Ok(idps) = st.store.list_idps(realm) else {
+        return vec![];
+    };
     let mut q = url::form_urlencoded::Serializer::new(String::new());
     for (k, v) in hidden(p) {
         q.append_pair(k, &v);
@@ -340,7 +335,7 @@ pub(crate) async fn password_login(st: &Shared, realm: &str, ip: &str, username:
         }
     };
     st.limiter.clear(&ukey);
-    rampart_core::audit::log(st.store.as_ref(), Some(realm), username, "login.success", &format!("password; ip={ip}"));
+    rampart_core::audit::log(st.store.as_ref(), Some(realm), username, "login.password", &format!("ip={ip}"));
     if stored_hash.as_deref().map_or(false, crypto::needs_rehash) {
         upgrade_hash(st, &user, password.to_string()).await;
     }
@@ -382,6 +377,13 @@ pub async fn submit(
     }
     match password_login(&st, &realm, &ip.0, &f.username, &f.password).await {
         Ok(user) => {
+            match crate::mfa::after_password(&st, &rl, &user, crate::mfa::Next::Oidc { params: f.p.clone() }) {
+                Ok(Some(r)) => return r,
+                Ok(None) => {
+                    rampart_core::audit::log(st.store.as_ref(), Some(&realm), &user.username, "login.success", &format!("password; ip={}", ip.0));
+                }
+                Err(r) => return r,
+            }
             let (sess, cookie) = match start_session(&st, &realm, &user.id, &headers) {
                 Ok(x) => x,
                 Err(r) => return r,

@@ -1,7 +1,7 @@
 {
   "tool": "rampart browserprobe",
-  "generated_at": "2026-12-06T13:53:51.211Z",
-  "base": "http://localhost:8080",
+  "generated_at": "2026-12-06T18:01:42.816Z",
+  "base": "http://localhost:18080",
   "realm": "demo",
   "browser": "158.0.8127.37",
   "headless": true,
@@ -11,49 +11,49 @@
       "name": "launch Chromium-family browser",
       "ok": true,
       "detail": "158.0.8127.37",
-      "at": "2026-12-06T13:53:50.534Z"
+      "at": "2026-12-06T18:01:42.337Z"
     },
     {
       "name": "enable Chrome WebAuthn virtual authenticator",
       "ok": true,
-      "detail": "authenticator dd81f149…",
-      "at": "2026-12-06T13:53:50.633Z"
+      "detail": "authenticator ca001959…",
+      "at": "2026-12-06T18:01:42.449Z"
     },
     {
       "name": "render OIDC login page and passkey script",
       "ok": true,
       "detail": "passkey button visible; stylesheet applied (system-ui)",
-      "at": "2026-12-06T13:53:50.700Z"
+      "at": "2026-12-06T18:01:42.517Z"
     },
     {
       "name": "sign in to the account page with password and CSRF-bound form",
       "ok": true,
       "detail": "HTTP 303, account controls rendered",
-      "at": "2026-12-06T13:53:50.923Z"
+      "at": "2026-12-06T18:01:42.642Z"
     },
     {
       "name": "register a passkey through navigator.credentials.create",
       "ok": true,
       "detail": "credential stored in browser authenticator; shown as \"Scanlab browser\"",
-      "at": "2026-12-06T13:53:51.027Z"
+      "at": "2026-12-06T18:01:42.700Z"
     },
     {
       "name": "sign out before testing passkey login",
       "ok": true,
       "detail": "session cookie cleared by logout",
-      "at": "2026-12-06T13:53:51.083Z"
+      "at": "2026-12-06T18:01:42.748Z"
     },
     {
       "name": "complete OIDC authorization with navigator.credentials.get",
       "ok": true,
       "detail": "client callback reached with code (43 chars) and matching state",
-      "at": "2026-12-06T13:53:51.211Z"
+      "at": "2026-12-06T18:01:42.816Z"
     },
     {
       "name": "no browser console errors or unexpected HTTP errors",
       "ok": true,
       "detail": "1 console messages, 0 HTTP >=400 responses",
-      "at": "2026-12-06T13:53:51.211Z"
+      "at": "2026-12-06T18:01:42.816Z"
     }
   ],
   "console_messages": [

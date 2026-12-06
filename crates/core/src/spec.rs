@@ -32,6 +32,10 @@ pub struct RealmSpec {
     pub access_token_ttl_secs: i64,
     #[serde(default = "d_refresh")]
     pub refresh_token_ttl_secs: i64,
+    /// Require an authenticator-app code (or recovery code) after every password login.
+    /// Passkeys and federated sign-ins are already strong authentication and are exempt.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_totp: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clients: Vec<ClientSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -165,6 +169,7 @@ impl RealmSpec {
             display_name,
             access_token_ttl_secs: d_access(),
             refresh_token_ttl_secs: d_refresh(),
+            require_totp: false,
             clients: vec![],
             users: vec![],
             identity_providers: vec![],
@@ -306,6 +311,7 @@ pub fn export(store: &dyn Store, realm: &str) -> Result<Option<RealmSpec>, Store
         display_name: if r.display_name != r.name { Some(r.display_name.clone()) } else { None },
         access_token_ttl_secs: r.access_token_ttl_secs,
         refresh_token_ttl_secs: r.refresh_token_ttl_secs,
+        require_totp: r.require_totp,
         clients: store
             .list_clients(realm)?
             .into_iter()
@@ -361,6 +367,7 @@ pub fn apply_with(store: &dyn Store, spec: &RealmSpec, dry_run: bool, master: Op
         display_name: spec.display_name.clone().unwrap_or_else(|| spec.realm.clone()),
         access_token_ttl_secs: spec.access_token_ttl_secs,
         refresh_token_ttl_secs: spec.refresh_token_ttl_secs,
+        require_totp: spec.require_totp,
     };
     let res = format!("realm {}", spec.realm);
     match store.get_realm(&spec.realm)? {
@@ -376,6 +383,9 @@ pub fn apply_with(store: &dyn Store, spec: &RealmSpec, dry_run: bool, master: Op
             }
             if e.refresh_token_ttl_secs != desired.refresh_token_ttl_secs {
                 f.push("refresh_token_ttl_secs");
+            }
+            if e.require_totp != desired.require_totp {
+                f.push("require_totp");
             }
             out.push(change(Action::Update, res, f));
         }

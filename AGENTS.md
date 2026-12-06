@@ -18,7 +18,7 @@ MSYS_NO_PATHCONV=1 docker run --rm \
 
 The named volumes keep the cargo cache and Linux target directory out of the Windows `target/`.
 A cold build is slow because OpenSSL is compiled from C; incremental test runs are much faster.
-At the 2026-12-06 security-remediation commit this is 62 tests.
+After the TOTP implementation the workspace has 78 tests.
 
 For a scan/debug binary:
 

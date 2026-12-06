@@ -8,5 +8,6 @@ pub mod limiter;
 pub mod model;
 pub mod spec;
 pub mod store;
+pub mod totp;
 
 pub use store::{Store, StoreError, StoreResult};

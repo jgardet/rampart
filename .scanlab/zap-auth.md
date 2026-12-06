@@ -70,7 +70,7 @@ The Content Security Policy fails to define one of the directives that has no fa
   * Method: `GET`
   * Parameter: `content-security-policy`
   * Attack: ``
-  * Evidence: `default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'sha256-RfA/Bb9SFKbtKsi/YHwe9QjVOUPVlZNifqNGOd6+gOs='; frame-ancestors 'none'; base-uri 'none'`
+  * Evidence: `default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'sha256-qVnqEcHxSTE2/+tptcfesbUQg70gugKQ0m6kAIATeTQ='; frame-ancestors 'none'; base-uri 'none'`
   * Other Info: `The directive(s): form-action is/are among the directives that do not fallback to default-src.`
 
 
@@ -112,8 +112,8 @@ A timestamp was disclosed by the application/web server. - Unix
   * Method: `GET`
   * Parameter: ``
   * Attack: ``
-  * Evidence: `1796554965`
-  * Other Info: `1796554965, which evaluates to: 2026-12-06 11:02:45.`
+  * Evidence: `1796583411`
+  * Other Info: `1796583411, which evaluates to: 2026-12-06 18:56:51.`
 
 
 Instances: 1

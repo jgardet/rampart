@@ -28,7 +28,7 @@ pub fn esc(s: &str) -> String {
 
 /// Base64-encoded SHA-256 of [`CSS`], for use as a CSP hash-source. Recompute this whenever the
 /// stylesheet changes: `sha256(CSS)`, base64 encoded.
-pub const STYLE_CSP_HASH: &str = "sha256-RfA/Bb9SFKbtKsi/YHwe9QjVOUPVlZNifqNGOd6+gOs=";
+pub const STYLE_CSP_HASH: &str = "sha256-qVnqEcHxSTE2/+tptcfesbUQg70gugKQ0m6kAIATeTQ=";
 
 const CSS: &str = r#":root{--accent:#2f5bea;--accent-fg:#fff;--bg:#f4f6fb;--card:#fff;--fg:#14171f;--muted:#5b6475;--border:#d7dbe4;--err:#b3261e;--radius:12px}
 @media(prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#181b22;--fg:#eceff5;--muted:#9aa3b5;--border:#2b303b;--err:#ff8a80}}
@@ -61,6 +61,7 @@ textarea{width:100%;min-height:22rem;padding:.7rem;border:1px solid var(--border
 .warn{background:color-mix(in srgb,#b08800 14%,transparent);border-radius:8px;padding:.6rem .8rem;margin:.5rem 0}
 code.secret{display:block;padding:.7rem;border:1px dashed var(--border);border-radius:8px;word-break:break-all;margin:.5rem 0}
 .row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:end}.row>*{flex:1;min-width:9rem}.row button{flex:0 0 auto}.mt04{margin-top:.4rem}.mt075{margin-top:.75rem}.prewrap{margin:0;white-space:pre-wrap}
+.qr{display:inline-block;background:#fff;padding:.7rem;border-radius:8px;border:1px solid var(--border);line-height:0}.qr svg{width:11rem;height:11rem}
 .err{background:color-mix(in srgb,var(--err) 12%,transparent);color:var(--err);border-radius:8px;padding:.6rem .8rem;margin-bottom:.5rem}"#;
 
 pub fn page(title: &str, body: &str) -> String {
@@ -158,6 +159,11 @@ pub struct PasskeyRow {
     pub created: String,
 }
 
+pub struct TotpSummary {
+    pub enabled: bool,
+    pub recovery_count: usize,
+}
+
 /// `YYYY-MM-DD` from unix seconds (UTC).
 pub fn ymd(secs: i64) -> String {
     let z = secs.div_euclid(86400) + 719468;
@@ -193,13 +199,11 @@ pub fn account_login_page(realm_name: &str, slug: &str, error: Option<&str>, use
     shell("Your account", &b)
 }
 
-pub fn account_page(realm_name: &str, slug: &str, username: &str, keys: &[PasskeyRow]) -> String {
+pub fn account_page(realm_name: &str, slug: &str, username: &str, keys: &[PasskeyRow], totp: &TotpSummary, csrf: &str) -> String {
     let slug = esc(slug);
-    let mut b = format!(
-        "<h1>Your account</h1><p class=\"sub\">{} · signed in as <strong>{}</strong></p><h2>Passkeys</h2>",
-        esc(realm_name),
-        esc(username)
-    );
+    let csrf = esc(csrf);
+    let mut b =
+        format!("<h1>Your account</h1><p class=\"sub\">{} · signed in as <strong>{}</strong></p><h2>Passkeys</h2>", esc(realm_name), esc(username));
     if keys.is_empty() {
         b.push_str("<p class=\"sub\">No passkeys yet. Add one to sign in with your fingerprint, face or security key.</p>");
     } else {
@@ -215,12 +219,83 @@ pub fn account_page(realm_name: &str, slug: &str, username: &str, keys: &[Passke
         b.push_str("</ul>");
     }
     b.push_str(&format!(
-        "<div id=\"pk-add\" hidden><label for=\"pk-name\">Name this passkey</label><input id=\"pk-name\" maxlength=\"64\" placeholder=\"e.g. Work laptop\">\
-<button type=\"button\" id=\"add-passkey\" data-start=\"/realms/{slug}/account/passkeys/register/start\" data-finish=\"/realms/{slug}/account/passkeys/register/finish\">Add a passkey</button></div>\
-<p class=\"sub\" id=\"pk-unsupported\" hidden>This browser does not support passkeys.</p><div class=\"err\" id=\"pk-err\" role=\"alert\" hidden></div>\
-<p><a href=\"/realms/{slug}/protocol/openid-connect/logout\">Sign out</a></p><script src=\"/realms/{slug}/static/passkey.js\" defer></script>"
+        "<div id=\"pk-add\" hidden><label for=\"pk-name\">Name this passkey</label><input id=\"pk-name\" maxlength=\"64\" placeholder=\"e.g. Work laptop\"><button type=\"button\" id=\"add-passkey\" data-start=\"/realms/{slug}/account/passkeys/register/start\" data-finish=\"/realms/{slug}/account/passkeys/register/finish\">Add a passkey</button></div><p class=\"sub\" id=\"pk-unsupported\" hidden>This browser does not support passkeys.</p><div class=\"err\" id=\"pk-err\" role=\"alert\" hidden></div>"
+    ));
+    b.push_str("<h2>Authenticator app</h2>");
+    if totp.enabled {
+        b.push_str(&format!(
+            "<p class=\"sub\">Enabled · {} recovery code{} remaining.</p><form method=\"post\" action=\"/realms/{slug}/account/totp/recovery\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><label for=\"rc\">Current authenticator code</label><input id=\"rc\" name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" required><button class=\"secondary\" type=\"submit\">Generate new recovery codes</button></form><form method=\"post\" action=\"/realms/{slug}/account/totp/disable\" class=\"mt075\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><label for=\"dc\">Current authenticator or recovery code</label><input id=\"dc\" name=\"code\" autocomplete=\"one-time-code\" required><button class=\"secondary\" type=\"submit\">Disable authenticator sign-in</button></form>",
+            totp.recovery_count,
+            if totp.recovery_count == 1 { "" } else { "s" }
+        ));
+    } else {
+        b.push_str(&format!(
+            "<p class=\"sub\">Add a one-time code from an authenticator app as a second factor after your password.</p><form method=\"post\" action=\"/realms/{slug}/account/totp/start\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><button class=\"secondary\" type=\"submit\">Set up an authenticator app</button></form>"
+        ));
+    }
+    b.push_str(&format!(
+        "<p><a href=\"/realms/{slug}/protocol/openid-connect/logout\">Sign out</a></p><script src=\"/realms/{slug}/static/passkey.js\" defer></script>"
     ));
     shell("Your account", &b)
+}
+
+/// SVG QR code for an otpauth URL, rendered locally without a network service.
+pub fn qr_svg(data: &str) -> String {
+    qrcode::QrCode::new(data.as_bytes()).map(|q| q.render::<qrcode::render::svg::Color>().min_dimensions(220, 220).build()).unwrap_or_default()
+}
+
+/// Second-factor form shown after a correct password. The ticket is the single-use pending-login id.
+pub fn totp_challenge_page(realm_name: &str, slug: &str, ticket: &str, error: Option<&str>) -> String {
+    let e = error.map(|m| format!("<div class=\"err\" role=\"alert\">{}</div>", esc(m))).unwrap_or_default();
+    shell(
+        "Enter your security code",
+        &format!(
+            "<h1>Two-factor sign-in</h1><p class=\"sub\">{}</p>{e}<p>Enter the current code from your authenticator app. If you cannot access it, use a recovery code.</p>\
+<form method=\"post\" action=\"/realms/{}/mfa/verify\"><input type=\"hidden\" name=\"ticket\" value=\"{}\">\
+<label for=\"c\">Authenticator or recovery code</label><input id=\"c\" name=\"code\" autocomplete=\"one-time-code\" autocapitalize=\"none\" spellcheck=\"false\" required autofocus>\
+<button type=\"submit\">Continue</button></form>",
+            esc(realm_name),
+            esc(slug),
+            esc(ticket)
+        ),
+    )
+}
+
+/// Authenticator enrollment. `qr_svg` is generated locally by the qrcode crate and is not user HTML.
+pub fn totp_enroll_page(realm_name: &str, slug: &str, ticket: &str, secret: &str, otpauth_url: &str, qr_svg: &str, error: Option<&str>) -> String {
+    let e = error.map(|m| format!("<div class=\"err\" role=\"alert\">{}</div>", esc(m))).unwrap_or_default();
+    let grouped = secret.chars().collect::<Vec<_>>().chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join(" ");
+    shell(
+        "Set up your authenticator",
+        &format!(
+            "<h1>Set up two-factor sign-in</h1><p class=\"sub\">{}</p>{e}<p>Scan this code with your authenticator app, or enter the setup key manually.</p>\
+<p class=\"qr\">{}</p><code class=\"secret\">{}</code><p><small><a href=\"{}\">Open in an authenticator app on this device</a></small></p>\
+<form method=\"post\" action=\"/realms/{}/mfa/enroll\"><input type=\"hidden\" name=\"ticket\" value=\"{}\">\
+<label for=\"c\">Enter the code shown by the app</label><input id=\"c\" name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" required autofocus>\
+<button type=\"submit\">Enable and continue</button></form>",
+            esc(realm_name),
+            qr_svg,
+            esc(&grouped),
+            esc(otpauth_url),
+            esc(slug),
+            esc(ticket)
+        ),
+    )
+}
+
+/// One-time display of recovery codes. Continuing consumes the pending enrollment/challenge ticket.
+pub fn recovery_codes_page(realm_name: &str, slug: &str, ticket: &str, codes: &[String]) -> String {
+    let list = codes.iter().map(|c| format!("<li><code>{}</code></li>", esc(c))).collect::<Vec<_>>().join("");
+    shell(
+        "Save your recovery codes",
+        &format!(
+            "<h1>Save your recovery codes</h1><p class=\"sub\">{}</p><div class=\"warn\">These codes are shown only once. Each works once. Store them somewhere safe; they are the way in if your authenticator is lost.</div>\
+<ul class=\"keys\">{list}</ul><form method=\"post\" action=\"/realms/{}/mfa/continue\"><input type=\"hidden\" name=\"ticket\" value=\"{}\"><button type=\"submit\">I saved them — continue</button></form>",
+            esc(realm_name),
+            esc(slug),
+            esc(ticket)
+        ),
+    )
 }
 
 pub const PASSKEY_JS: &str = include_str!("passkey.js");
@@ -241,7 +316,14 @@ mod tests {
     #[test]
     fn escapes_user_input() {
         let hidden = [("state", "\"><script>x</script>".to_string())];
-        let html = login_page(&LoginView { realm_name: "<b>", realm_slug: None, error: Some("<i>"), username: "\"", hidden: &hidden, social: &[("<b>".into(), "/x?a=1&b=2".into())] });
+        let html = login_page(&LoginView {
+            realm_name: "<b>",
+            realm_slug: None,
+            error: Some("<i>"),
+            username: "\"",
+            hidden: &hidden,
+            social: &[("<b>".into(), "/x?a=1&b=2".into())],
+        });
         assert!(!html.contains("<script>x"));
         assert!(!html.contains("<b>"));
     }

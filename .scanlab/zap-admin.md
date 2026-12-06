@@ -66,8 +66,8 @@ A timestamp was disclosed by the application/web server. - Unix
   * Method: `GET`
   * Parameter: ``
   * Attack: ``
-  * Evidence: `1796555070`
-  * Other Info: `1796555070, which evaluates to: 2026-12-06 11:04:30.`
+  * Evidence: `1796583490`
+  * Other Info: `1796583490, which evaluates to: 2026-12-06 18:58:10.`
 
 
 Instances: 1

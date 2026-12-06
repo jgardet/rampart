@@ -35,14 +35,14 @@ enum Cmd {
         /// Trust X-Forwarded-For (right-most entry) for rate limiting; enable only behind your own proxy
         #[arg(long, env = "RAMPART_TRUST_PROXY")]
         trust_proxy: bool,
-        /// Master key (base64, 32 bytes) that seals signing keys at rest; create one with `rampart generate-master-key`
+        /// Master key (base64, 32 bytes) that seals signing keys and other secrets at rest; create one with `rampart generate-master-key`
         #[arg(long, env = "RAMPART_MASTER_KEY", hide_env_values = true)]
         master_key: Option<String>,
         /// Rotate each realm's signing key after this many days (0 = never)
         #[arg(long, env = "RAMPART_KEY_ROTATION_DAYS", default_value_t = 90)]
         key_rotation_days: u32,
     },
-    /// Print a new random master key for encrypting signing keys at rest
+    /// Print a new random master key for encrypting secrets at rest
     GenerateMasterKey,
     /// Rotate signing keys now (one realm, or all). Works on a stopped or running database.
     RotateKeys {
@@ -107,18 +107,18 @@ fn parse_master(k: Option<String>) -> Result<Option<MasterKey>, Box<dyn Error>> 
     }
 }
 
-/// Refuses to start if stored keys cannot be read; seals plaintext keys when a master key is set.
+/// Refuses to start if stored secrets cannot be read; seals plaintext secrets when a master key is set.
 fn prepare_keys(store: &dyn Store, master: Option<&MasterKey>) -> Result<(), Box<dyn Error>> {
     keyring::check_all(store, master)?;
     match master {
         Some(m) => {
             let n = keyring::encrypt_all(store, m)?;
             if n > 0 {
-                println!("sealed {n} signing key(s) at rest");
+                println!("sealed {n} secret(s) at rest");
             }
         }
         None => eprintln!(
-            "warning: signing keys are stored unencrypted. Set RAMPART_MASTER_KEY (create one with `rampart generate-master-key`) to seal them."
+            "warning: signing keys, provider secrets and TOTP secrets are stored unencrypted. Set RAMPART_MASTER_KEY (create one with `rampart generate-master-key`) to seal them."
         ),
     }
     Ok(())

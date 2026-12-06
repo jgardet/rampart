@@ -11,3 +11,6 @@ users:
   - username: alice
     email: alice@example.com
     password: scan-password-not-real
+  - username: bob
+    email: bob@example.com
+    password: scan-password-not-real

@@ -38,7 +38,17 @@ impl AdminState {
     /// `secure_cookies`: set the `Secure` flag (true when served over https).
     /// `trust_proxy`: read the client IP from the right-most `X-Forwarded-For` entry.
     pub fn new(store: Arc<dyn Store>, token: String, secure_cookies: bool, trust_proxy: bool) -> Self {
-        Self { store, token, secure_cookies, trust_proxy, sessions: Mutex::new(HashMap::new()), limiter: Limiter::default(), master_key: None, issuer_base: String::new(), csrf_secret: crypto::random_token(32) }
+        Self {
+            store,
+            token,
+            secure_cookies,
+            trust_proxy,
+            sessions: Mutex::new(HashMap::new()),
+            limiter: Limiter::default(),
+            master_key: None,
+            issuer_base: String::new(),
+            csrf_secret: crypto::random_token(32),
+        }
     }
 
     /// Public base URL, shown to admins as the redirect URI to register at identity providers.
@@ -62,12 +72,7 @@ pub(crate) struct ClientIp(pub String);
 async fn stamp_ip(State(st): State<Shared>, mut req: Request, next: Next) -> Response {
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_string());
     let ip = if st.trust_proxy {
-        req.headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.rsplit(',').next())
-            .map(|v| v.trim().to_string())
-            .or(peer)
+        req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit(',').next()).map(|v| v.trim().to_string()).or(peer)
     } else {
         peer
     };
@@ -99,6 +104,7 @@ pub fn router(st: Shared) -> Router {
         .route("/admin/realms/:realm/clients", get(list_clients))
         .route("/admin/realms/:realm/users", get(list_users))
         .route("/admin/realms/:realm/users/:id", delete(delete_user_api))
+        .route("/admin/realms/:realm/users/:id/totp", delete(reset_totp_api))
         .route("/admin/realms/:realm/audit", get(list_audit))
         .route("/admin/realms/:realm/keys", get(list_keys_api))
         .route("/admin/realms/:realm/keys/rotate", post(rotate_key_api))
@@ -132,13 +138,7 @@ struct PutQuery {
     dry_run: bool,
 }
 
-async fn put_realm(
-    State(st): State<Shared>,
-    Path(realm): Path<String>,
-    Query(q): Query<PutQuery>,
-    h: HeaderMap,
-    body: String,
-) -> Response {
+async fn put_realm(State(st): State<Shared>, Path(realm): Path<String>, Query(q): Query<PutQuery>, h: HeaderMap, body: String) -> Response {
     if !authorized(&st, &h) {
         return deny();
     }
@@ -192,7 +192,8 @@ async fn get_realm(State(st): State<Shared>, Path(realm): Path<String>, h: Heade
         Ok(None) => fail(StatusCode::NOT_FOUND, "realm not found"),
         Ok(Some(r)) => Json(json!({
             "realm": r.name, "display_name": r.display_name,
-            "access_token_ttl_secs": r.access_token_ttl_secs, "refresh_token_ttl_secs": r.refresh_token_ttl_secs
+            "access_token_ttl_secs": r.access_token_ttl_secs, "refresh_token_ttl_secs": r.refresh_token_ttl_secs,
+            "require_totp": r.require_totp
         }))
         .into_response(),
     }
@@ -202,9 +203,7 @@ async fn list_clients(State(st): State<Shared>, Path(realm): Path<String>, h: He
     match read(&st, &h, |s| s.list_clients(&realm)) {
         Err(r) => r,
         Ok(v) => Json(
-            v.into_iter()
-                .map(|c| json!({"client_id": c.client_id, "public": c.public, "redirect_uris": c.redirect_uris}))
-                .collect::<Vec<Value>>(),
+            v.into_iter().map(|c| json!({"client_id": c.client_id, "public": c.public, "redirect_uris": c.redirect_uris})).collect::<Vec<Value>>(),
         )
         .into_response(),
     }
@@ -215,7 +214,15 @@ async fn list_users(State(st): State<Shared>, Path(realm): Path<String>, h: Head
         Err(r) => r,
         Ok(v) => Json(
             v.into_iter()
-                .map(|u| json!({"id": u.id, "username": u.username, "email": u.email, "enabled": u.enabled, "has_password": u.password_hash.is_some()}))
+                .map(|u| {
+                    let totp = st.store.get_totp(&realm, &u.id).ok().flatten();
+                    json!({
+                        "id": u.id, "username": u.username, "email": u.email, "enabled": u.enabled,
+                        "has_password": u.password_hash.is_some(),
+                        "totp_enabled": totp.is_some(),
+                        "totp_recovery_count": totp.map(|t| t.recovery_count).unwrap_or(0)
+                    })
+                })
                 .collect::<Vec<Value>>(),
         )
         .into_response(),
@@ -240,6 +247,36 @@ async fn delete_user_api(State(st): State<Shared>, Path((realm, id)): Path<(Stri
         }
         None => fail(StatusCode::NOT_FOUND, "user not found"),
     }
+}
+
+async fn reset_totp_api(State(st): State<Shared>, Path((realm, id)): Path<(String, String)>, h: HeaderMap) -> Response {
+    if !authorized(&st, &h) {
+        return deny();
+    }
+    let username = match st.store.get_user_by_id(&realm, &id) {
+        Ok(Some(u)) => u.username,
+        Ok(None) => return fail(StatusCode::NOT_FOUND, "user not found"),
+        Err(e) => {
+            tracing::error!("{e}");
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
+    let deleted = match st.store.delete_totp(&realm, &id) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::error!("{e}");
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
+    if !deleted {
+        return fail(StatusCode::NOT_FOUND, "totp not enrolled");
+    }
+    if let Err(e) = st.store.revoke_user_grants(&realm, &id) {
+        tracing::error!("{e}");
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    }
+    audit::log(st.store.as_ref(), Some(&realm), "admin-api", "user.totp_reset", &username);
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn list_keys_api(State(st): State<Shared>, Path(realm): Path<String>, h: HeaderMap) -> Response {
@@ -281,11 +318,7 @@ async fn rotate_key_api(State(st): State<Shared>, Path(realm): Path<String>, h: 
 async fn list_audit(State(st): State<Shared>, Path(realm): Path<String>, h: HeaderMap) -> Response {
     match read(&st, &h, |s| s.list_audit(Some(&realm), 200)) {
         Err(r) => r,
-        Ok(v) => Json(
-            v.into_iter()
-                .map(|e| json!({"ts": e.ts, "actor": e.actor, "action": e.action, "detail": e.detail}))
-                .collect::<Vec<Value>>(),
-        )
-        .into_response(),
+        Ok(v) => Json(v.into_iter().map(|e| json!({"ts": e.ts, "actor": e.actor, "action": e.action, "detail": e.detail})).collect::<Vec<Value>>())
+            .into_response(),
     }
 }

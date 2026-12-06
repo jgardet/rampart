@@ -20,8 +20,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{collections::HashMap, sync::Mutex};
 use webauthn_rs::prelude::{
-    Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential, Url, Uuid,
-    Webauthn, WebauthnBuilder,
+    Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential, Url, Uuid, Webauthn, WebauthnBuilder,
 };
 
 const CEREMONY_TTL_SECS: i64 = 300;
@@ -53,10 +52,7 @@ impl Ceremonies {
             m.retain(|_, c| c.expires_at > now);
         }
         let cid = crypto::random_token(24);
-        m.insert(
-            cid.clone(),
-            Ceremony { realm: realm.into(), user_id: user_id.into(), pending, expires_at: now + CEREMONY_TTL_SECS },
-        );
+        m.insert(cid.clone(), Ceremony { realm: realm.into(), user_id: user_id.into(), pending, expires_at: now + CEREMONY_TTL_SECS });
         cid
     }
 
@@ -85,11 +81,7 @@ fn webauthn_for(st: &Shared, rl: &Realm) -> Result<Webauthn, String> {
     if host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') {
         return Err("passkeys need a domain name in the issuer URL (localhost or id.example.com), not an IP address".into());
     }
-    WebauthnBuilder::new(&host, &origin)
-        .map_err(|e| e.to_string())?
-        .rp_name(&rl.display_name)
-        .build()
-        .map_err(|e| e.to_string())
+    WebauthnBuilder::new(&host, &origin).map_err(|e| e.to_string())?.rp_name(&rl.display_name).build().map_err(|e| e.to_string())
 }
 
 fn webauthn_or_503(st: &Shared, rl: &Realm) -> Result<Webauthn, Response> {
@@ -114,7 +106,7 @@ fn user_uuid(user_id: &str) -> Uuid {
     Uuid::from_slice(&h[..16]).expect("16 bytes")
 }
 
-fn require_user(st: &Shared, realm: &str, h: &HeaderMap) -> Result<User, Response> {
+pub(crate) fn require_user(st: &Shared, realm: &str, h: &HeaderMap) -> Result<User, Response> {
     if !origin_ok(st, h) {
         return Err(jerr(StatusCode::FORBIDDEN, "cross-origin request refused"));
     }
@@ -151,13 +143,18 @@ pub async fn account_show(State(st): State<Shared>, Path(realm): Path<String>, h
         Ok(None) => account_login_response(&st, &rl, &headers, None, "", StatusCode::OK),
         Ok(Some((user, _))) => {
             let rows: Vec<web::PasskeyRow> = match st.store.list_passkeys(&realm, &user.id) {
-                Ok(v) => v
-                    .into_iter()
-                    .map(|k| web::PasskeyRow { id: k.id, name: k.name, created: web::ymd(k.created_at) })
-                    .collect(),
+                Ok(v) => v.into_iter().map(|k| web::PasskeyRow { id: k.id, name: k.name, created: web::ymd(k.created_at) }).collect(),
                 Err(e) => return internal(e),
             };
-            authorize::html(StatusCode::OK, web::account_page(&rl.display_name, &realm, &user.username, &rows))
+            let totp = match st.store.get_totp(&realm, &user.id) {
+                Ok(t) => web::TotpSummary { enabled: t.is_some(), recovery_count: t.map(|t| t.recovery_count).unwrap_or(0) },
+                Err(e) => return internal(e),
+            };
+            let csrf = match crate::mfa::management_csrf(&st, &headers, &realm, &user) {
+                Ok(c) => c,
+                Err(r) => return r,
+            };
+            authorize::html(StatusCode::OK, web::account_page(&rl.display_name, &realm, &user.username, &rows, &totp, &csrf))
         }
     }
 }
@@ -194,6 +191,13 @@ pub async fn account_login(
     let page = |status: StatusCode, msg: &str| account_login_response(&st, &rl, &headers, Some(msg), &f.username, status);
     match authorize::password_login(&st, &realm, &ip.0, &f.username, &f.password).await {
         Ok(user) => {
+            match crate::mfa::after_password(&st, &rl, &user, crate::mfa::Next::AccountLogin) {
+                Ok(Some(r)) => return r,
+                Ok(None) => {
+                    rampart_core::audit::log(st.store.as_ref(), Some(&realm), &user.username, "login.success", &format!("password; ip={}", ip.0));
+                }
+                Err(r) => return r,
+            }
             let (_, cookie) = match authorize::start_session(&st, &realm, &user.id, &headers) {
                 Ok(x) => x,
                 Err(r) => return r,
@@ -391,7 +395,9 @@ fn json_redirect(r: Response) -> Response {
     if r.status() != StatusCode::SEE_OTHER {
         return r;
     }
-    let Some(loc) = r.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()).map(String::from) else { return r };
+    let Some(loc) = r.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()).map(String::from) else {
+        return r;
+    };
     let mut out = json_nostore(StatusCode::OK, json!({ "redirect": loc }));
     for c in r.headers().get_all(header::SET_COOKIE) {
         out.headers_mut().append(header::SET_COOKIE, c.clone());

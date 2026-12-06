@@ -205,6 +205,7 @@ pub fn from_keycloak(docs: &[Value], realm_override: Option<&str>) -> Result<Imp
         display_name: s(realm_doc, "displayName").filter(|d| !d.is_empty()).map(String::from),
         access_token_ttl_secs: access,
         refresh_token_ttl_secs: refresh,
+        require_totp: false,
         clients,
         users,
         identity_providers: vec![],
