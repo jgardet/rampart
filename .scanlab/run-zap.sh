@@ -15,14 +15,12 @@ scan() {
     MSYS_NO_PATHCONV=1 docker run --rm -e PYTHONUNBUFFERED=1 --network scanlab \
         -v "$WRK:/zap/wrk" "$IMAGE" \
         zap-full-scan.py -t "$target" -m 1 -T 5 \
-        -r "zap-$name.html" -J "zap-$name.json" -w "zap-$name.md" -I \
-        -z '-config scanner.threadPerHost=2 -config scanner.maxScanDurationInMins=4' \
-        > "$WRK/zap-$name.out" 2>&1
-    rc=$?
-    echo "$rc" > "$WRK/zap-$name.exit"
-    return "$rc"
+        -w "zap-$name.md" -I \
+        -z '-config scanner.threadPerHost=2 -config scanner.maxScanDurationInMins=4'
 }
 
-scan auth "$AUTH"
-scan admin 'http://rampart-scan-target:8080/admin/ui'
-scan full 'http://rampart-scan-target:8080/'
+rc=0
+scan auth "$AUTH" || rc=1
+scan admin 'http://rampart-scan-target:8080/admin/ui' || rc=1
+scan full 'http://rampart-scan-target:8080/' || rc=1
+exit "$rc"

@@ -37,16 +37,21 @@ Not covered:
   refresh rotation, and family revocation after refresh-token reuse.
 - `browser/browserprobe.mjs` plus `browser/package*.json` — Playwright-core browser probe. It uses Chrome's CDP
   WebAuthn virtual authenticator, so the real browser WebAuthn implementation is exercised without a human touch.
-- `browserprobe.json` / `browserprobe.out` — passing Chrome 158 browser evidence.
-- `zap-auth.{out,html,json,md}` — ZAP full scan seeded at the OIDC authorization URL.
-- `zap-admin.{out,html,json,md}` — ZAP full scan seeded at the admin sign-in page.
-- `zap-full.{out,html,json,md}` — ZAP full scan seeded at the server root.
-- `zap-*.exit` — shell exit statuses for the scan commands. The scans were run with `-I`, so warnings do not make
-  the command fail; read the reports rather than treating exit 0 as “zero findings”.
+- `browserprobe.json` — structured passing Chrome 158 browser evidence; the terminal output is not duplicated.
+- `zap-auth.md` — canonical ZAP report seeded at the OIDC authorization URL.
+- `zap-admin.md` — canonical ZAP report seeded at the admin sign-in page.
+- `zap-full.md` — canonical ZAP report seeded at the server root.
 - `run-zap.sh` — exact ZAP invocations, for use against a fresh disposable scan container.
 
 The ZAP scans used `ghcr.io/zaproxy/zaproxy:stable` (ZAP 2.17.1) with the active scanner limited to two threads
-per host and four minutes per scan.
+per host and four minutes per scan. The Markdown reports are the canonical committed artifacts; duplicate HTML/JSON
+renderings, repetitive scanner stdout, and one-file-per-scan exit codes are intentionally not committed. The scans
+were run with `-I`, so warning findings do not fail the command and the reports remain the source of truth. The
+recorded runs all exited 0:
+
+- OIDC authorization seed: 9 URLs, `PASS: 141`, `WARN-NEW: 2`, `FAIL-NEW: 0`.
+- Admin sign-in seed: 6 URLs, `PASS: 142`, `WARN-NEW: 1`, `FAIL-NEW: 0`.
+- Server-root seed: 4 URLs, `PASS: 143`, `WARN-NEW: 0`, `FAIL-NEW: 0`.
 
 ## Result summary
 

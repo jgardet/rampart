@@ -1,8 +1,0 @@
-PASS  launch Chromium-family browser — 158.0.8127.37
-PASS  enable Chrome WebAuthn virtual authenticator — authenticator dd81f149…
-PASS  render OIDC login page and passkey script — passkey button visible; stylesheet applied (system-ui)
-PASS  sign in to the account page with password and CSRF-bound form — HTTP 303, account controls rendered
-PASS  register a passkey through navigator.credentials.create — credential stored in browser authenticator; shown as "Scanlab browser"
-PASS  sign out before testing passkey login — session cookie cleared by logout
-PASS  complete OIDC authorization with navigator.credentials.get — client callback reached with code (43 chars) and matching state
-PASS  no browser console errors or unexpected HTTP errors — 1 console messages, 0 HTTP >=400 responses
