@@ -12,7 +12,7 @@ cross-origin-embedder-policy: require-corp
 cross-origin-resource-policy: same-origin
 permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)
 content-length: 1345
-date: Sun, 06 Dec 2026 10:07:22 GMT
+date: Sun, 06 Dec 2026 10:12:01 GMT
 
 
 ## auth-page-headers
@@ -22,14 +22,14 @@ cache-control: no-store
 x-frame-options: DENY
 referrer-policy: no-referrer
 content-security-policy: default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'sha256-RfA/Bb9SFKbtKsi/YHwe9QjVOUPVlZNifqNGOd6+gOs='; frame-ancestors 'none'; base-uri 'none'
-set-cookie: rampart_preauth=VuAJSFUv6Lbk-C8mLzJ_D1UMx6dwG042zidpiwTVTWw; Path=/realms/demo; HttpOnly; SameSite=Strict; Max-Age=3600
+set-cookie: rampart_preauth=ThHpq7_RdraQAv6XxZindU6grCLlL4XTLu5baD-pDBM; Path=/realms/demo; HttpOnly; SameSite=Strict; Max-Age=3600
 x-content-type-options: nosniff
 cross-origin-opener-policy: same-origin
 cross-origin-embedder-policy: require-corp
 cross-origin-resource-policy: same-origin
 permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)
 content-length: 5221
-date: Sun, 06 Dec 2026 10:07:22 GMT
+date: Sun, 06 Dec 2026 10:12:01 GMT
 
 auth page bytes: 5221
 
@@ -46,7 +46,7 @@ cross-origin-embedder-policy: require-corp
 cross-origin-resource-policy: same-origin
 permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)
 content-length: 4150
-date: Sun, 06 Dec 2026 10:07:22 GMT
+date: Sun, 06 Dec 2026 10:12:01 GMT
 
 location present: no
 
@@ -60,7 +60,7 @@ cross-origin-embedder-policy: require-corp
 cross-origin-resource-policy: same-origin
 permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)
 content-length: 0
-date: Sun, 06 Dec 2026 10:07:22 GMT
+date: Sun, 06 Dec 2026 10:12:01 GMT
 
 
 ## login-csrf-proof
@@ -76,7 +76,7 @@ cross-origin-embedder-policy: require-corp
 cross-origin-resource-policy: same-origin
 permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)
 content-length: 4105
-date: Sun, 06 Dec 2026 10:07:22 GMT
+date: Sun, 06 Dec 2026 10:12:01 GMT
 
 
 ## admin-login-csrf-proof
@@ -92,7 +92,7 @@ cross-origin-embedder-policy: require-corp
 cross-origin-resource-policy: same-origin
 permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)
 content-length: 4069
-date: Sun, 06 Dec 2026 10:07:22 GMT
+date: Sun, 06 Dec 2026 10:12:01 GMT
 
 
 ## userinfo-without-token
@@ -107,7 +107,7 @@ cross-origin-embedder-policy: require-corp
 cross-origin-resource-policy: same-origin
 permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)
 content-length: 68
-date: Sun, 06 Dec 2026 10:07:22 GMT
+date: Sun, 06 Dec 2026 10:12:01 GMT
 
 {"error":"invalid_token","error_description":"missing bearer token"}
 
@@ -121,7 +121,7 @@ cross-origin-embedder-policy: require-corp
 cross-origin-resource-policy: same-origin
 permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)
 content-length: 76
-date: Sun, 06 Dec 2026 10:07:22 GMT
+date: Sun, 06 Dec 2026 10:12:01 GMT
 
 {"error":"unauthorized","hint":"send 'Authorization: Bearer <admin token>'"}
 
@@ -132,14 +132,14 @@ cache-control: no-store
 x-frame-options: DENY
 referrer-policy: no-referrer
 content-security-policy: default-src 'none'; style-src 'sha256-RfA/Bb9SFKbtKsi/YHwe9QjVOUPVlZNifqNGOd6+gOs='; frame-ancestors 'none'; base-uri 'none'; form-action 'self'
-set-cookie: rampart_admin_preauth=HbpHm3V67ERS-m14xxzYy6gtyD-F0TOb4JLFAJyEElo; Path=/admin; HttpOnly; SameSite=Strict; Max-Age=3600
+set-cookie: rampart_admin_preauth=RtPpMTv9sQsm_6x0BS4L6P9uh-gnzKdK91R0XT89dds; Path=/admin; HttpOnly; SameSite=Strict; Max-Age=3600
 x-content-type-options: nosniff
 cross-origin-opener-policy: same-origin
 cross-origin-embedder-policy: require-corp
 cross-origin-resource-policy: same-origin
 permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)
 content-length: 4326
-date: Sun, 06 Dec 2026 10:07:22 GMT
+date: Sun, 06 Dec 2026 10:12:01 GMT
 
 
 ## passkey-cross-origin

@@ -12,8 +12,9 @@ line auth-page-headers
 curl -sS -D - -o /tmp/auth.html "$AUTH" | sed -n '1,20p'
 printf 'auth page bytes: '; wc -c < /tmp/auth.html
 line unregistered-redirect-uri
-curl -sS -D - -o /tmp/bad.html "$B/realms/demo/protocol/openid-connect/auth?response_type=code&client_id=web&redirect_uri=http%3A%2F%2Fevil.example%2Fcb&scope=openid&state=x&code_challenge=$CH&code_challenge_method=S256" | sed -n '1,14p'
-printf 'location present: '; grep -i '^location:' /tmp/bad.html 2>/dev/null || echo no
+curl -sS -D /tmp/bad.headers -o /tmp/bad.html "$B/realms/demo/protocol/openid-connect/auth?response_type=code&client_id=web&redirect_uri=http%3A%2F%2Fevil.example%2Fcb&scope=openid&state=x&code_challenge=$CH&code_challenge_method=S256"
+sed -n '1,14p' /tmp/bad.headers
+printf 'location present: '; grep -i '^location:' /tmp/bad.headers 2>/dev/null || echo no
 line missing-pkce-redirects-error
 curl -sS -D - -o /dev/null "$B/realms/demo/protocol/openid-connect/auth?response_type=code&client_id=web&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcb&scope=openid&state=x" | sed -n '1,12p'
 line login-csrf-proof
