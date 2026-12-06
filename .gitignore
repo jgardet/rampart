@@ -7,3 +7,6 @@
 
 # local demo spec (contains demo credentials)
 demo.yaml
+# scanlab browser probe
+.scanlab/browser/node_modules/
+.scanlab/browserprobe-failure.png

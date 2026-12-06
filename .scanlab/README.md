@@ -15,12 +15,14 @@ Covered:
 - unauthenticated admin login/API behavior;
 - cross-origin passkey JSON requests;
 - reflected input escaping and security response headers;
-- ZAP passive and active scan rules reachable from the scan targets.
+- ZAP passive and active scan rules reachable from the scan targets;
+- a real Chromium browser end-to-end passkey run: rendered pages, password login, `navigator.credentials.create`,
+  sign-out, `navigator.credentials.get`, and arrival at the registered OIDC client redirect.
 
 Not covered:
 
 - an independent security audit or OpenID Connect conformance certification;
-- real Google/Microsoft sign-in, hardware passkeys, or real-browser end-to-end tests;
+- real Google/Microsoft sign-in, hardware passkeys/platform biometrics, non-Chromium browsers, or interactive browser UX;
 - authenticated admin-console scanning beyond the login/session boundary;
 - DOM XSS scanning with a browser harness and OAST-only vulnerability classes;
 - load, soak, multi-instance, or production TLS/proxy behavior.
@@ -33,6 +35,9 @@ Not covered:
 - `flowprobe.py` / `flowprobe.out` — browser-shaped OIDC flow. It first proves that a CSRF-less password POST is
   refused, then reads the real form/cookie, signs in, redeems the code, checks replay rejection, userinfo,
   refresh rotation, and family revocation after refresh-token reuse.
+- `browser/browserprobe.mjs` plus `browser/package*.json` — Playwright-core browser probe. It uses Chrome's CDP
+  WebAuthn virtual authenticator, so the real browser WebAuthn implementation is exercised without a human touch.
+- `browserprobe.json` / `browserprobe.out` — passing Chrome 158 browser evidence.
 - `zap-auth.{out,html,json,md}` — ZAP full scan seeded at the OIDC authorization URL.
 - `zap-admin.{out,html,json,md}` — ZAP full scan seeded at the admin sign-in page.
 - `zap-full.{out,html,json,md}` — ZAP full scan seeded at the server root.
@@ -63,6 +68,16 @@ Browser-shaped flow probe:
 - Authorization-code replay: **400**.
 - Refresh-token reuse: **400**, and the replacement token was revoked with the family.
 
+Real-browser probe (headless Chrome 158.0.8127.37):
+
+- The OIDC login page rendered, the CSP-approved inline stylesheet applied, and `passkey.js` revealed the passkey button.
+- Password login to the account page succeeded with the CSRF-bound browser form.
+- `navigator.credentials.create` registered a passkey in Chrome's virtual authenticator; the account page listed it after reload.
+- Logout cleared the session.
+- `navigator.credentials.get` completed passkey sign-in and reached the registered client callback with a fresh authorization
+  code and matching state.
+- Chrome reported **0 console errors** and Rampart returned **0 unexpected HTTP >=400 responses** during the run.
+
 ZAP:
 
 - No high-severity alerts and no active-scan exploit alerts.
@@ -92,5 +107,16 @@ The exact container plumbing is machine-specific, but the scan procedure is:
 2. Run `probe.sh` in a curl-capable container attached to the same network.
 3. Run `flowprobe.py` in a Python container attached to the same network.
 4. Run `SCANLAB_HOST_PATH=/absolute/path/to/.scanlab ./run-zap.sh` (on Windows/MSYS, use the `/c/...` form).
+5. For the browser probe, run a disposable server with the issuer visible to the browser as localhost
+   (`--issuer-base http://localhost:8080`, with the port published if the server is in Docker), then:
+
+   ```sh
+   cd .scanlab/browser
+   npm ci --ignore-scripts
+   npm run probe
+   ```
+
+   `playwright-core` does not download a browser. Install Chrome/Edge/Chromium or set `CHROME_PATH`.
+   Set `BROWSERPROBE_HEADED=1` to watch the run; the recorded evidence used the default headless mode.
 
 Do not scan a production realm or reuse these credentials.

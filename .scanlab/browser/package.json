@@ -1,0 +1,11 @@
+{
+  "name": "rampart-browserprobe",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "probe": "node browserprobe.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "1.65.0"
+  }
+}

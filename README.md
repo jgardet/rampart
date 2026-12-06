@@ -15,7 +15,7 @@ described in YAML with a plan/apply workflow, and a server-rendered admin consol
 
 > **Status: pre-1.0; internally security-tested, not independently reviewed.** It passes its own test suite and
 > the documented internal security scanlab in [.scanlab](.scanlab/) (see [Verification](#verification)), but has had
-> no external audit, no OpenID conformance run and no real-browser test. Before production use, finish the remaining
+> no external audit and no OpenID conformance run. Before production use, finish the remaining
 > items marked *Security* in the [backlog](BACKLOG.md) and get an independent review.
 
 ## Highlights
@@ -370,9 +370,9 @@ The `Store` trait is synchronous and backend-agnostic; a Postgres backend would 
 - Client authentication: lockout after repeated bad secrets (right secret refused while locked, other clients unaffected), counter reset on success, per-IP budget for unknown clients.
 - Social login against a mock provider that checks the client secret, redirect URI and PKCE and can issue forged tokens: Google, Microsoft (tid+oid, unverified e-mail, tenant restriction) and generic OIDC; state binding and replay; forged audience, issuer, expiry, nonce, signature, HS256 and `alg: none`; linking only after password proof; domain restrictions; sealed provider secrets; admin console planning, validation, unlinking and cascade on user deletion.
 - The running binary was exercised over HTTP (apply, serve, admin console, deletion, static assets), and `ldd` shows no `libssl`/`libcrypto`. Key handling was also run on the real binary: plaintext start with warning, sealing at startup, rotation while serving, and the refusals for a wrong, missing and malformed master key.
-- Internal security scanlab: manual HTTP probes, a browser-shaped OIDC flow probe, and ZAP passive/active scans are preserved in [.scanlab](.scanlab/). The scan found no high-severity or active-scan exploit alerts; remaining findings and one deliberate OIDC `form-action` exception are explained there.
+- Internal security scanlab: manual HTTP probes, a browser-shaped OIDC flow probe, a real Chromium passkey run using Chrome's virtual authenticator, and ZAP passive/active scans are preserved in [.scanlab](.scanlab/). The scan found no high-severity or active-scan exploit alerts; remaining findings and one deliberate OIDC `form-action` exception are explained there.
 
-**Not verified:** real Google or Microsoft sign-ins (see Social login specifics), real browsers (the passkey script has never run in one), hardware security keys, the OpenID
+**Not verified:** real Google or Microsoft sign-ins (see Social login specifics), hardware security keys or platform biometrics, non-Chromium browsers and interactive browser UX, the OpenID
 conformance suite, behaviour under load, and anything on non-Linux platforms.
 
 ## Known limitations

@@ -1,0 +1,71 @@
+{
+  "tool": "rampart browserprobe",
+  "generated_at": "2026-12-06T13:53:51.211Z",
+  "base": "http://localhost:8080",
+  "realm": "demo",
+  "browser": "158.0.8127.37",
+  "headless": true,
+  "ok": true,
+  "checks": [
+    {
+      "name": "launch Chromium-family browser",
+      "ok": true,
+      "detail": "158.0.8127.37",
+      "at": "2026-12-06T13:53:50.534Z"
+    },
+    {
+      "name": "enable Chrome WebAuthn virtual authenticator",
+      "ok": true,
+      "detail": "authenticator dd81f149…",
+      "at": "2026-12-06T13:53:50.633Z"
+    },
+    {
+      "name": "render OIDC login page and passkey script",
+      "ok": true,
+      "detail": "passkey button visible; stylesheet applied (system-ui)",
+      "at": "2026-12-06T13:53:50.700Z"
+    },
+    {
+      "name": "sign in to the account page with password and CSRF-bound form",
+      "ok": true,
+      "detail": "HTTP 303, account controls rendered",
+      "at": "2026-12-06T13:53:50.923Z"
+    },
+    {
+      "name": "register a passkey through navigator.credentials.create",
+      "ok": true,
+      "detail": "credential stored in browser authenticator; shown as \"Scanlab browser\"",
+      "at": "2026-12-06T13:53:51.027Z"
+    },
+    {
+      "name": "sign out before testing passkey login",
+      "ok": true,
+      "detail": "session cookie cleared by logout",
+      "at": "2026-12-06T13:53:51.083Z"
+    },
+    {
+      "name": "complete OIDC authorization with navigator.credentials.get",
+      "ok": true,
+      "detail": "client callback reached with code (43 chars) and matching state",
+      "at": "2026-12-06T13:53:51.211Z"
+    },
+    {
+      "name": "no browser console errors or unexpected HTTP errors",
+      "ok": true,
+      "detail": "1 console messages, 0 HTTP >=400 responses",
+      "at": "2026-12-06T13:53:51.211Z"
+    }
+  ],
+  "console_messages": [
+    {
+      "type": "info",
+      "text": "Autofocus processing was blocked because a document already has a focused element."
+    }
+  ],
+  "error_responses": [],
+  "notes": [
+    "Chromium is driven through Playwright; WebAuthn is answered by Chrome's virtual authenticator over CDP.",
+    "The external OIDC client callback localhost:3000 is intercepted in the browser context and fulfilled locally so the redirect target can be verified without running a client application.",
+    "Authorization codes, cookies, and credential material are intentionally not written to this evidence file."
+  ]
+}
