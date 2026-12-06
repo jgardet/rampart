@@ -1,5 +1,5 @@
 use crate::limiter::{MAX_IP_FAILS, MAX_USER_FAILS};
-use crate::{internal, ClientIp, Shared};
+use crate::{csrf, internal, ClientIp, Shared};
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
@@ -29,6 +29,7 @@ pub struct LoginForm {
     p: AuthParams,
     username: String,
     password: String,
+    csrf: Option<String>,
 }
 
 pub(crate) struct Valid {
@@ -43,22 +44,25 @@ pub(crate) struct Valid {
 const SUPPORTED_SCOPES: [&str; 4] = ["openid", "profile", "email", "offline_access"];
 
 pub(crate) fn html(status: StatusCode, body: String) -> Response {
-    (
+    let mut r = (
         status,
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
             (header::X_FRAME_OPTIONS, "DENY"),
             (header::REFERRER_POLICY, "no-referrer"),
-            // No form-action directive on purpose: browsers apply it to the post-login redirect too.
-            (
-                header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
-            ),
         ],
         body,
     )
-        .into_response()
+        .into_response();
+    // No form-action directive on purpose: browsers apply it to the post-login redirect too.
+    // The inline stylesheet is allowed by hash rather than unsafe-inline; passkey.js is same-origin.
+    let csp = format!(
+        "default-src 'none'; script-src 'self'; connect-src 'self'; style-src '{}'; frame-ancestors 'none'; base-uri 'none'",
+        rampart_web::STYLE_CSP_HASH
+    );
+    r.headers_mut().insert(header::CONTENT_SECURITY_POLICY, csp.parse().expect("valid CSP"));
+    r
 }
 
 fn see_other(loc: &str) -> Response {
@@ -163,6 +167,32 @@ fn hidden(p: &AuthParams) -> Vec<(&'static str, String)> {
     v
 }
 
+/// Unambiguous canonical form of the authorization request carried by the login form.
+fn csrf_context(p: &AuthParams) -> String {
+    let mut out = String::new();
+    for (k, v) in hidden(p) {
+        out.push_str(&format!("{}:{}={}:{};", k.len(), k, v.len(), v));
+    }
+    out
+}
+
+fn login_page_response(st: &Shared, rl: &Realm, p: &AuthParams, headers: &HeaderMap, error: Option<&str>, username: &str, status: StatusCode) -> Response {
+    let issued = csrf::issue(st, headers, &rl.name, csrf::OIDC_LOGIN, &csrf_context(p));
+    let mut h = hidden(p);
+    h.push(("csrf", issued.token.clone()));
+    let social = social_links(st, &rl.name, p);
+    let mut r = html(status, login_page(&LoginView { realm_name: &rl.display_name, realm_slug: Some(&rl.name), error, username, hidden: &h, social: &social }));
+    csrf::attach_cookie(&mut r, &issued);
+    r
+}
+
+pub(crate) fn csrf_refused() -> Response {
+    html(
+        StatusCode::FORBIDDEN,
+        error_page("Request refused", "The sign-in form is missing, stale or expired. Go back to the application, start sign-in again and retry."),
+    )
+}
+
 pub(crate) const SSO_COOKIE: &str = "rampart_sso";
 const SSO_TTL_SECS: i64 = 8 * 3600;
 
@@ -232,9 +262,7 @@ pub async fn show(State(st): State<Shared>, Path(realm): Path<String>, headers: 
     if prompt.contains(&"none") {
         return redirect_with(&v.redirect_uri, &st.issuer(&realm), v.state.as_deref(), &[("error", "login_required")]);
     }
-    let h = hidden(&p);
-    let social = social_links(&st, &realm, &p);
-    html(StatusCode::OK, login_page(&LoginView { realm_name: &rl.display_name, realm_slug: Some(&rl.name), error: None, username: "", hidden: &h, social: &social }))
+    login_page_response(&st, &rl, &p, &headers, None, "", StatusCode::OK)
 }
 
 pub(crate) async fn verify_pw(password: String, hash: Option<String>) -> bool {
@@ -263,10 +291,8 @@ fn social_links(st: &Shared, realm: &str, p: &AuthParams) -> Vec<(String, String
         .collect()
 }
 
-fn login_error(st: &Shared, rl: &Realm, p: &AuthParams, username: &str, status: StatusCode, msg: &str) -> Response {
-    let h = hidden(p);
-    let social = social_links(st, &rl.name, p);
-    html(status, login_page(&LoginView { realm_name: &rl.display_name, realm_slug: Some(&rl.name), error: Some(msg), username, hidden: &h, social: &social }))
+fn login_error(st: &Shared, rl: &Realm, p: &AuthParams, headers: &HeaderMap, username: &str, status: StatusCode, msg: &str) -> Response {
+    login_page_response(st, rl, p, headers, Some(msg), username, status)
 }
 
 /// Replaces a foreign hash (e.g. imported from Keycloak) with argon2id after a successful login.
@@ -351,6 +377,9 @@ pub async fn submit(
         Ok(x) => x,
         Err(r) => return r,
     };
+    if !csrf::verify(&st, &headers, &realm, csrf::OIDC_LOGIN, &csrf_context(&f.p), f.csrf.as_deref()) {
+        return csrf_refused();
+    }
     match password_login(&st, &realm, &ip.0, &f.username, &f.password).await {
         Ok(user) => {
             let (sess, cookie) = match start_session(&st, &realm, &user.id, &headers) {
@@ -360,9 +389,9 @@ pub async fn submit(
             finish(&st, &realm, &v, &user.id, sess.auth_time, Some(cookie), &sess.token_hash)
         }
         Err(LoginFail::Internal(r)) => r,
-        Err(LoginFail::Invalid) => login_error(&st, &rl, &f.p, &f.username, StatusCode::UNAUTHORIZED, "Invalid username or password."),
+        Err(LoginFail::Invalid) => login_error(&st, &rl, &f.p, &headers, &f.username, StatusCode::UNAUTHORIZED, "Invalid username or password."),
         Err(LoginFail::Throttled(secs)) => {
-            let mut r = login_error(&st, &rl, &f.p, &f.username, StatusCode::TOO_MANY_REQUESTS, &throttle_message(secs));
+            let mut r = login_error(&st, &rl, &f.p, &headers, &f.username, StatusCode::TOO_MANY_REQUESTS, &throttle_message(secs));
             if let Ok(hv) = secs.to_string().parse() {
                 r.headers_mut().insert(header::RETRY_AFTER, hv);
             }

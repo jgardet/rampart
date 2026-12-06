@@ -1,0 +1,11 @@
+csrfless login status 403 location False
+login page status 200 has csrf True
+login status 303
+login redirect has code True
+token status 200
+token json keys ['access_token', 'expires_in', 'id_token', 'refresh_expires_in', 'refresh_token', 'scope', 'token_type']
+code replay status 400 {"error":"invalid_grant","error_description":"invalid, expired or already used c
+userinfo status 200 {"email":"alice@example.com","preferred_username":"alice","sub":"fTzMs25WuRmc62WSuNwDiQ"}
+first refresh status 200
+refresh reuse status 400 {"error":"invalid_grant","error_description":"refresh token reuse detected; the session was revoked, please si
+family revoked after reuse (new token fails) 400 {"error":"invalid_grant","error_description":"invalid or expired refresh token"}

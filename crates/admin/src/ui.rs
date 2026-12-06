@@ -9,7 +9,7 @@ use axum::{
     Extension, Form, Router,
 };
 use rampart_core::{
-    audit, crypto,
+    audit, crypto, csrf as csrf_tokens,
     keyring,
     model::*,
     spec::{self, Action, Change, RealmSpec, SpecError},
@@ -21,6 +21,7 @@ use std::collections::HashSet;
 const COOKIE: &str = "rampart_admin";
 const TTL_SECS: i64 = 3600;
 const LOGIN_MAX_FAILS: u32 = 10;
+const PREAUTH_COOKIE: &str = "rampart_admin_preauth";
 const MIN_PASSWORD: usize = 8;
 
 pub(crate) struct UiSession {
@@ -91,18 +92,23 @@ pub(crate) fn routes() -> Router<Shared> {
 // ------------------------------------------------------------------ plumbing
 
 fn html(status: StatusCode, body: String) -> Response {
-    (
+    let mut r = (
         status,
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
             (header::X_FRAME_OPTIONS, "DENY"),
             (header::REFERRER_POLICY, "no-referrer"),
-            (header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
         ],
         body,
     )
-        .into_response()
+        .into_response();
+    let csp = format!(
+        "default-src 'none'; style-src '{}'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        rampart_web::STYLE_CSP_HASH
+    );
+    r.headers_mut().insert(header::CONTENT_SECURITY_POLICY, csp.parse().expect("valid CSP"));
+    r
 }
 
 fn redirect(to: &str) -> Response {
@@ -139,6 +145,39 @@ fn realm_or_404(st: &AdminState, name: &str) -> Result<Realm, Response> {
         Ok(None) => Err(not_found("This realm does not exist.")),
         Err(e) => Err(internal(e)),
     }
+}
+
+fn cookie_named<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    h.get(header::COOKIE)?.to_str().ok()?.split(';').filter_map(|c| c.trim().split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| v)
+}
+
+fn issue_login_csrf(st: &AdminState, h: &HeaderMap) -> (String, Option<String>) {
+    let i = csrf_tokens::issue(&st.csrf_secret, cookie_named(h, PREAUTH_COOKIE), "admin-login", "admin", "", TTL_SECS);
+    let set = i.new_cookie.then(|| {
+        format!(
+            "{PREAUTH_COOKIE}={}; Path=/admin; HttpOnly; SameSite=Strict; Max-Age={TTL_SECS}{}",
+            i.cookie,
+            if st.secure_cookies { "; Secure" } else { "" }
+        )
+    });
+    (i.token, set)
+}
+
+fn verify_login_csrf(st: &AdminState, h: &HeaderMap, token: Option<&str>) -> bool {
+    let Some(token) = token else { return false };
+    csrf_tokens::verify(&st.csrf_secret, cookie_named(h, PREAUTH_COOKIE), "admin-login", "admin", "", token)
+}
+
+fn attach_cookie(r: &mut Response, set: Option<&str>) {
+    if let Some(c) = set {
+        if let Ok(v) = c.parse() {
+            r.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
+}
+
+fn preauth_refused() -> Response {
+    html(StatusCode::FORBIDDEN, page("Refused", r#"<h1>Request refused</h1><p class="sub">The sign-in form is missing, stale or expired. Reload the page and try again.</p>"#))
 }
 
 fn layout(csrf: &str, title: &str, inner: &str) -> String {
@@ -212,28 +251,39 @@ fn tabs(realm: &str, active: &str) -> String {
 
 // ------------------------------------------------------------------ sign-in
 
-fn login_page(error: Option<&str>) -> String {
-    let e = error.map(|m| format!("<div class=\"err\" role=\"alert\">{}</div>", esc(m))).unwrap_or_default();
+fn login_page(error: Option<&str>, csrf: &str) -> String {
+    let e = error.map(|m| format!(r#"<div class="err" role="alert">{}</div>"#, esc(m))).unwrap_or_default();
     page(
         "Admin sign-in",
         &format!(
-            "<h1>Rampart admin</h1><p class=\"sub\">Sign in with the admin token.</p>{e}<form method=\"post\" action=\"/admin/ui/login\">\
-<label for=\"t\">Admin token</label><input id=\"t\" name=\"token\" type=\"password\" autocomplete=\"off\" required autofocus><button type=\"submit\">Sign in</button></form>"
+            r#"<h1>Rampart admin</h1><p class="sub">Sign in with the admin token.</p>{e}<form method="post" action="/admin/ui/login"><input type="hidden" name="csrf" value="{}"><label for="t">Admin token</label><input id="t" name="token" type="password" autocomplete="off" required autofocus><button type="submit">Sign in</button></form>"#,
+            esc(csrf)
         ),
     )
+}
+
+fn login_response(st: &AdminState, h: &HeaderMap, error: Option<&str>, status: StatusCode) -> Response {
+    let (csrf, set) = issue_login_csrf(st, h);
+    let mut r = html(status, login_page(error, &csrf));
+    attach_cookie(&mut r, set.as_deref());
+    r
 }
 
 #[derive(Deserialize)]
 struct LoginForm {
     token: String,
+    csrf: Option<String>,
 }
 
-async fn login(State(st): State<Shared>, Extension(ip): Extension<ClientIp>, Form(f): Form<LoginForm>) -> Response {
+async fn login(State(st): State<Shared>, headers: HeaderMap, Extension(ip): Extension<ClientIp>, Form(f): Form<LoginForm>) -> Response {
+    if !verify_login_csrf(&st, &headers, f.csrf.as_deref()) {
+        return preauth_refused();
+    }
     let now = crypto::now();
     let key = format!("admin:ip:{}", ip.0);
     if let Some(secs) = st.limiter.blocked(&key, LOGIN_MAX_FAILS, now) {
         let mins = (secs + 59) / 60;
-        return html(StatusCode::TOO_MANY_REQUESTS, login_page(Some(&format!("Too many failed attempts. Try again in {mins} minute(s)."))));
+        return login_response(&st, &headers, Some(&format!("Too many failed attempts. Try again in {mins} minute(s).")), StatusCode::TOO_MANY_REQUESTS);
     }
     if !st.token.is_empty() && crypto::ct_eq(f.token.trim(), &st.token) {
         st.limiter.clear(&key);
@@ -247,7 +297,7 @@ async fn login(State(st): State<Shared>, Extension(ip): Extension<ClientIp>, For
     } else {
         st.limiter.fail(&key, now);
         audit::log(st.store.as_ref(), None, "admin", "admin.login_failure", &format!("ip={}", ip.0));
-        html(StatusCode::UNAUTHORIZED, login_page(Some("That token is not valid.")))
+        login_response(&st, &headers, Some("That token is not valid."), StatusCode::UNAUTHORIZED)
     }
 }
 
@@ -271,7 +321,7 @@ async fn logout(State(st): State<Shared>, headers: HeaderMap, Form(f): Form<Csrf
 // ------------------------------------------------------------------ dashboard
 
 async fn index(State(st): State<Shared>, headers: HeaderMap, Query(q): Query<Flash>) -> Response {
-    let Some(csrf) = st.session_csrf(&headers) else { return html(StatusCode::OK, login_page(None)) };
+    let Some(csrf) = st.session_csrf(&headers) else { return login_response(&st, &headers, None, StatusCode::OK) };
     let realms = match st.store.list_realms() {
         Ok(r) => r,
         Err(e) => return internal(e),
@@ -399,7 +449,7 @@ async fn realm_page(State(st): State<Shared>, Path(realm): Path<String>, headers
 <form class=\"inline\" method=\"post\" action=\"{base}/toggle\">{c}<button class=\"sm secondary\" type=\"submit\">{}</button></form> \
 <form class=\"inline\" method=\"post\" action=\"{base}/revoke\">{c}<button class=\"sm secondary\" type=\"submit\">Sign out everywhere</button></form> \
 <a href=\"{base}/delete\">Delete…</a>\
-<form method=\"post\" action=\"{base}/password\" style=\"margin-top:.4rem\">{c}<div class=\"row\"><input name=\"password\" type=\"password\" placeholder=\"New password\" autocomplete=\"new-password\" minlength=\"8\" required><button class=\"sm\" type=\"submit\">Set</button></div></form></td></tr>",
+<form method=\"post\" action=\"{base}/password\" class=\"mt04\">{c}<div class=\"row\"><input name=\"password\" type=\"password\" placeholder=\"New password\" autocomplete=\"new-password\" minlength=\"8\" required><button class=\"sm\" type=\"submit\">Set</button></div></form></td></tr>",
             esc(&u.username),
             esc(u.email.as_deref().unwrap_or("")),
             if u.enabled { "on" } else { "off" },
@@ -486,7 +536,7 @@ fn keys_section(st: &AdminState, rl: &Realm, csrf: &str) -> String {
         format!("<table><tr><th>Key</th><th>Created (UTC)</th><th>Status</th><th>At rest</th></tr>{rows}</table>")
     };
     format!(
-        "<h2>Signing keys</h2>{table}<form method=\"post\" action=\"/admin/ui/realms/{}/keys/rotate\" style=\"margin-top:.75rem\">{}<button class=\"sm secondary\" type=\"submit\">Rotate signing key</button></form>",
+        "<h2>Signing keys</h2>{table}<form method=\"post\" action=\"/admin/ui/realms/{}/keys/rotate\" class=\"mt075\">{}<button class=\"sm secondary\" type=\"submit\">Rotate signing key</button></form>",
         esc(&rl.name),
         hidden(csrf)
     )
@@ -770,7 +820,7 @@ fn spec_view(csrf: &str, realm: &str, yaml: &str, banner: &str) -> String {
         "<h1>{r}</h1>{}<p class=\"sub\">The realm as a spec. Secrets and password hashes are not shown: leave them out to keep what is stored, \
 add <code>secret:</code> / <code>password:</code> to set them. Preview first, then apply.</p>{banner}\
 <form method=\"post\" action=\"/admin/ui/realms/{r}/spec\">{}<textarea name=\"yaml\" spellcheck=\"false\" aria-label=\"Realm spec\">{}</textarea>\
-<div class=\"row\" style=\"margin-top:.75rem\"><button class=\"secondary\" type=\"submit\" name=\"action\" value=\"plan\">Preview changes</button>\
+<div class=\"row mt075\"><button class=\"secondary\" type=\"submit\" name=\"action\" value=\"plan\">Preview changes</button>\
 <button type=\"submit\" name=\"action\" value=\"apply\">Apply</button></div></form>",
         tabs(realm, "spec"),
         hidden(csrf),
@@ -808,7 +858,7 @@ async fn spec_post(State(st): State<Shared>, Path(realm): Path<String>, headers:
     let err_box = |msg: &str| {
         html(
             StatusCode::UNPROCESSABLE_ENTITY,
-            layout(&csrf, "Spec", &spec_view(&csrf, &realm, &f.yaml, &format!("<div class=\"err\" role=\"alert\"><pre style=\"margin:0;white-space:pre-wrap\">{}</pre></div>", esc(msg)))),
+            layout(&csrf, "Spec", &spec_view(&csrf, &realm, &f.yaml, &format!("<div class=\"err\" role=\"alert\"><pre class=\"prewrap\">{}</pre></div>", esc(msg)))),
         )
     };
     let spec = match RealmSpec::from_yaml(&f.yaml) {

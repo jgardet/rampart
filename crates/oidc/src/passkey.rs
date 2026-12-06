@@ -6,7 +6,7 @@
 //! works with every authenticator. A passkey is verified with user verification required, so it is a
 //! complete login on its own (possession + biometric/PIN).
 use crate::authorize::{self, AuthParams, LoginFail};
-use crate::{internal, json_nostore, ClientIp, Shared};
+use crate::{csrf, internal, json_nostore, ClientIp, Shared};
 use axum::{
     extract::{Path, State},
     http::{header, HeaderMap, StatusCode},
@@ -148,7 +148,7 @@ pub async fn account_show(State(st): State<Shared>, Path(realm): Path<String>, h
     };
     match authorize::current_session(&st, &realm, &headers) {
         Err(r) => r,
-        Ok(None) => authorize::html(StatusCode::OK, web::account_login_page(&rl.display_name, &realm, None, "")),
+        Ok(None) => account_login_response(&st, &rl, &headers, None, "", StatusCode::OK),
         Ok(Some((user, _))) => {
             let rows: Vec<web::PasskeyRow> = match st.store.list_passkeys(&realm, &user.id) {
                 Ok(v) => v
@@ -166,6 +166,14 @@ pub async fn account_show(State(st): State<Shared>, Path(realm): Path<String>, h
 pub struct AccountLogin {
     username: String,
     password: String,
+    csrf: Option<String>,
+}
+
+fn account_login_response(st: &Shared, rl: &Realm, headers: &HeaderMap, error: Option<&str>, username: &str, status: StatusCode) -> Response {
+    let issued = csrf::issue(st, headers, &rl.name, csrf::ACCOUNT_LOGIN, "");
+    let mut r = authorize::html(status, web::account_login_page(&rl.display_name, &rl.name, error, username, &issued.token));
+    csrf::attach_cookie(&mut r, &issued);
+    r
 }
 
 pub async fn account_login(
@@ -180,9 +188,10 @@ pub async fn account_login(
         Ok(None) => return authorize::html(StatusCode::NOT_FOUND, web::error_page("Not found", "This realm does not exist.")),
         Err(e) => return internal(e),
     };
-    let page = |status: StatusCode, msg: &str| {
-        authorize::html(status, web::account_login_page(&rl.display_name, &realm, Some(msg), &f.username))
-    };
+    if !csrf::verify(&st, &headers, &realm, csrf::ACCOUNT_LOGIN, "", f.csrf.as_deref()) {
+        return authorize::csrf_refused();
+    }
+    let page = |status: StatusCode, msg: &str| account_login_response(&st, &rl, &headers, Some(msg), &f.username, status);
     match authorize::password_login(&st, &realm, &ip.0, &f.username, &f.password).await {
         Ok(user) => {
             let (_, cookie) = match authorize::start_session(&st, &realm, &user.id, &headers) {

@@ -1,0 +1,13 @@
+realm: demo
+display_name: Demo Security Scan
+clients:
+  - client_id: web
+    public: true
+    redirect_uris: ["http://localhost:3000/cb"]
+  - client_id: backend
+    secret: scan-client-secret-not-real
+    redirect_uris: []
+users:
+  - username: alice
+    email: alice@example.com
+    password: scan-password-not-real

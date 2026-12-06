@@ -1,0 +1,150 @@
+
+## healthz
+ok
+HTTP 200
+
+## discovery-headers
+HTTP/1.1 200 OK
+content-type: application/json
+x-content-type-options: nosniff
+cross-origin-opener-policy: same-origin
+cross-origin-embedder-policy: require-corp
+cross-origin-resource-policy: same-origin
+permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)
+content-length: 1345
+date: Sun, 06 Dec 2026 10:07:22 GMT
+
+
+## auth-page-headers
+HTTP/1.1 200 OK
+content-type: text/html; charset=utf-8
+cache-control: no-store
+x-frame-options: DENY
+referrer-policy: no-referrer
+content-security-policy: default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'sha256-RfA/Bb9SFKbtKsi/YHwe9QjVOUPVlZNifqNGOd6+gOs='; frame-ancestors 'none'; base-uri 'none'
+set-cookie: rampart_preauth=VuAJSFUv6Lbk-C8mLzJ_D1UMx6dwG042zidpiwTVTWw; Path=/realms/demo; HttpOnly; SameSite=Strict; Max-Age=3600
+x-content-type-options: nosniff
+cross-origin-opener-policy: same-origin
+cross-origin-embedder-policy: require-corp
+cross-origin-resource-policy: same-origin
+permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)
+content-length: 5221
+date: Sun, 06 Dec 2026 10:07:22 GMT
+
+auth page bytes: 5221
+
+## unregistered-redirect-uri
+HTTP/1.1 400 Bad Request
+content-type: text/html; charset=utf-8
+cache-control: no-store
+x-frame-options: DENY
+referrer-policy: no-referrer
+content-security-policy: default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'sha256-RfA/Bb9SFKbtKsi/YHwe9QjVOUPVlZNifqNGOd6+gOs='; frame-ancestors 'none'; base-uri 'none'
+x-content-type-options: nosniff
+cross-origin-opener-policy: same-origin
+cross-origin-embedder-policy: require-corp
+cross-origin-resource-policy: same-origin
+permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)
+content-length: 4150
+date: Sun, 06 Dec 2026 10:07:22 GMT
+
+location present: no
+
+## missing-pkce-redirects-error
+HTTP/1.1 303 See Other
+location: http://localhost:3000/cb?error=invalid_request&error_description=PKCE+is+required%3A+send+code_challenge+with+method+S256&state=x&iss=http%3A%2F%2Frampart-scan-target%3A8080%2Frealms%2Fdemo
+cache-control: no-store
+x-content-type-options: nosniff
+cross-origin-opener-policy: same-origin
+cross-origin-embedder-policy: require-corp
+cross-origin-resource-policy: same-origin
+permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)
+content-length: 0
+date: Sun, 06 Dec 2026 10:07:22 GMT
+
+
+## login-csrf-proof
+HTTP/1.1 403 Forbidden
+content-type: text/html; charset=utf-8
+cache-control: no-store
+x-frame-options: DENY
+referrer-policy: no-referrer
+content-security-policy: default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'sha256-RfA/Bb9SFKbtKsi/YHwe9QjVOUPVlZNifqNGOd6+gOs='; frame-ancestors 'none'; base-uri 'none'
+x-content-type-options: nosniff
+cross-origin-opener-policy: same-origin
+cross-origin-embedder-policy: require-corp
+cross-origin-resource-policy: same-origin
+permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)
+content-length: 4105
+date: Sun, 06 Dec 2026 10:07:22 GMT
+
+
+## admin-login-csrf-proof
+HTTP/1.1 403 Forbidden
+content-type: text/html; charset=utf-8
+cache-control: no-store
+x-frame-options: DENY
+referrer-policy: no-referrer
+content-security-policy: default-src 'none'; style-src 'sha256-RfA/Bb9SFKbtKsi/YHwe9QjVOUPVlZNifqNGOd6+gOs='; frame-ancestors 'none'; base-uri 'none'; form-action 'self'
+x-content-type-options: nosniff
+cross-origin-opener-policy: same-origin
+cross-origin-embedder-policy: require-corp
+cross-origin-resource-policy: same-origin
+permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)
+content-length: 4069
+date: Sun, 06 Dec 2026 10:07:22 GMT
+
+
+## userinfo-without-token
+HTTP/1.1 401 Unauthorized
+content-type: application/json
+cache-control: no-store
+pragma: no-cache
+www-authenticate: Bearer error="invalid_token"
+x-content-type-options: nosniff
+cross-origin-opener-policy: same-origin
+cross-origin-embedder-policy: require-corp
+cross-origin-resource-policy: same-origin
+permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)
+content-length: 68
+date: Sun, 06 Dec 2026 10:07:22 GMT
+
+{"error":"invalid_token","error_description":"missing bearer token"}
+
+## admin-api-without-token
+HTTP/1.1 401 Unauthorized
+content-type: application/json
+www-authenticate: Bearer
+x-content-type-options: nosniff
+cross-origin-opener-policy: same-origin
+cross-origin-embedder-policy: require-corp
+cross-origin-resource-policy: same-origin
+permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)
+content-length: 76
+date: Sun, 06 Dec 2026 10:07:22 GMT
+
+{"error":"unauthorized","hint":"send 'Authorization: Bearer <admin token>'"}
+
+## admin-ui-headers
+HTTP/1.1 200 OK
+content-type: text/html; charset=utf-8
+cache-control: no-store
+x-frame-options: DENY
+referrer-policy: no-referrer
+content-security-policy: default-src 'none'; style-src 'sha256-RfA/Bb9SFKbtKsi/YHwe9QjVOUPVlZNifqNGOd6+gOs='; frame-ancestors 'none'; base-uri 'none'; form-action 'self'
+set-cookie: rampart_admin_preauth=HbpHm3V67ERS-m14xxzYy6gtyD-F0TOb4JLFAJyEElo; Path=/admin; HttpOnly; SameSite=Strict; Max-Age=3600
+x-content-type-options: nosniff
+cross-origin-opener-policy: same-origin
+cross-origin-embedder-policy: require-corp
+cross-origin-resource-policy: same-origin
+permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)
+content-length: 4326
+date: Sun, 06 Dec 2026 10:07:22 GMT
+
+
+## passkey-cross-origin
+{"error":"cross-origin request refused"}
+HTTP 403
+
+## xss-state-escaped
+raw script present: NO

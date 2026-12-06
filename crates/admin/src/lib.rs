@@ -5,7 +5,7 @@ mod ui;
 
 use axum::{
     extract::{ConnectInfo, Path, Query, Request, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
@@ -31,13 +31,14 @@ pub struct AdminState {
     limiter: Limiter,
     master_key: Option<MasterKey>,
     issuer_base: String,
+    csrf_secret: String,
 }
 
 impl AdminState {
     /// `secure_cookies`: set the `Secure` flag (true when served over https).
     /// `trust_proxy`: read the client IP from the right-most `X-Forwarded-For` entry.
     pub fn new(store: Arc<dyn Store>, token: String, secure_cookies: bool, trust_proxy: bool) -> Self {
-        Self { store, token, secure_cookies, trust_proxy, sessions: Mutex::new(HashMap::new()), limiter: Limiter::default(), master_key: None, issuer_base: String::new() }
+        Self { store, token, secure_cookies, trust_proxy, sessions: Mutex::new(HashMap::new()), limiter: Limiter::default(), master_key: None, issuer_base: String::new(), csrf_secret: crypto::random_token(32) }
     }
 
     /// Public base URL, shown to admins as the redirect URI to register at identity providers.
@@ -74,6 +75,24 @@ async fn stamp_ip(State(st): State<Shared>, mut req: Request, next: Next) -> Res
     next.run(req).await
 }
 
+async fn harden_response(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    for (name, value) in [
+        ("x-content-type-options", "nosniff"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cross-origin-embedder-policy", "require-corp"),
+        ("cross-origin-resource-policy", "same-origin"),
+        ("permissions-policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)"),
+    ] {
+        let name = HeaderName::from_static(name);
+        if !h.contains_key(&name) {
+            h.insert(name, HeaderValue::from_static(value));
+        }
+    }
+    resp
+}
+
 pub fn router(st: Shared) -> Router {
     Router::new()
         .route("/admin/realms/:realm", put(put_realm).get(get_realm))
@@ -85,6 +104,7 @@ pub fn router(st: Shared) -> Router {
         .route("/admin/realms/:realm/keys/rotate", post(rotate_key_api))
         .merge(ui::routes())
         .layer(middleware::from_fn_with_state(st.clone(), stamp_ip))
+        .layer(middleware::from_fn(harden_response))
         .with_state(st)
 }
 

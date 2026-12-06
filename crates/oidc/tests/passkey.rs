@@ -59,6 +59,23 @@ fn get(path: &str, cookie: Option<&str>) -> Request<Body> {
     b.body(Body::empty()).unwrap()
 }
 
+fn cookie_named(h: &HeaderMap, name: &str) -> String {
+    h.get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|c| {
+            let pair = c.split(';').next().unwrap();
+            pair.split_once('=').filter(|(k, _)| *k == name).map(|_| pair.to_string())
+        })
+        .unwrap_or_else(|| panic!("{name} cookie missing"))
+}
+
+fn hidden_input(body: &str, name: &str) -> String {
+    let needle = format!("name=\"{name}\" value=\"");
+    let i = body.find(&needle).unwrap_or_else(|| panic!("hidden input {name} missing")) + needle.len();
+    body[i..i + body[i..].find('"').unwrap()].to_string()
+}
+
 fn post_json(path: &str, body: &Value, cookie: Option<&str>, origin: Option<&str>) -> Request<Body> {
     let mut b = Request::builder().method(Method::POST).uri(path).header(header::CONTENT_TYPE, "application/json");
     if let Some(c) = cookie {
@@ -71,15 +88,24 @@ fn post_json(path: &str, body: &Value, cookie: Option<&str>, origin: Option<&str
 }
 
 async fn account_cookie(app: &Router, user: &str, pw: &str) -> String {
+    let (s, h, page) = send(app, get(&format!("{R}/account"), None)).await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    let preauth = cookie_named(&h, "rampart_preauth");
+    let csrf = hidden_input(&page, "csrf");
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    ser.append_pair("csrf", &csrf);
+    ser.append_pair("username", user);
+    ser.append_pair("password", pw);
     let req = Request::builder()
         .method(Method::POST)
         .uri(format!("{R}/account"))
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(Body::from(form(&[("username", user), ("password", pw)])))
+        .header(header::COOKIE, preauth)
+        .body(Body::from(ser.finish()))
         .unwrap();
     let (s, h, _) = send(app, req).await;
     assert_eq!(s, StatusCode::SEE_OTHER);
-    h[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string()
+    cookie_named(&h, "rampart_sso")
 }
 
 fn params() -> Value {
@@ -118,6 +144,18 @@ async fn passkey_register_login_and_attacks() {
     // account page: login form first, then the passkey manager
     let (s, _, b) = send(&app, get(&format!("{R}/account"), None)).await;
     assert!(s == StatusCode::OK && b.contains("Password") && !b.contains("Add a passkey"));
+
+    // A cross-site form post without the pre-authentication token is refused before authentication.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("{R}/account"))
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(form(&[("username", "alice"), ("password", "correct horse")])))
+        .unwrap();
+    let (s, h, _) = send(&app, req).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(h.get(header::SET_COOKIE).is_none(), "no session may be created without CSRF validation");
+
     let cookie = account_cookie(&app, "alice", "correct horse").await;
     let (_, _, b) = send(&app, get(&format!("{R}/account"), Some(&cookie))).await;
     assert!(b.contains("Add a passkey") && b.contains("signed in as"));

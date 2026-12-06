@@ -26,6 +26,10 @@ pub fn esc(s: &str) -> String {
     o
 }
 
+/// Base64-encoded SHA-256 of [`CSS`], for use as a CSP hash-source. Recompute this whenever the
+/// stylesheet changes: `sha256(CSS)`, base64 encoded.
+pub const STYLE_CSP_HASH: &str = "sha256-RfA/Bb9SFKbtKsi/YHwe9QjVOUPVlZNifqNGOd6+gOs=";
+
 const CSS: &str = r#":root{--accent:#2f5bea;--accent-fg:#fff;--bg:#f4f6fb;--card:#fff;--fg:#14171f;--muted:#5b6475;--border:#d7dbe4;--err:#b3261e;--radius:12px}
 @media(prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#181b22;--fg:#eceff5;--muted:#9aa3b5;--border:#2b303b;--err:#ff8a80}}
 *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
@@ -56,7 +60,7 @@ textarea{width:100%;min-height:22rem;padding:.7rem;border:1px solid var(--border
 .ok{background:color-mix(in srgb,#1a7f37 14%,transparent);border-radius:8px;padding:.6rem .8rem;margin:.5rem 0}
 .warn{background:color-mix(in srgb,#b08800 14%,transparent);border-radius:8px;padding:.6rem .8rem;margin:.5rem 0}
 code.secret{display:block;padding:.7rem;border:1px dashed var(--border);border-radius:8px;word-break:break-all;margin:.5rem 0}
-.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:end}.row>*{flex:1;min-width:9rem}.row button{flex:0 0 auto}
+.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:end}.row>*{flex:1;min-width:9rem}.row button{flex:0 0 auto}.mt04{margin-top:.4rem}.mt075{margin-top:.75rem}.prewrap{margin:0;white-space:pre-wrap}
 .err{background:color-mix(in srgb,var(--err) 12%,transparent);color:var(--err);border-radius:8px;padding:.6rem .8rem;margin-bottom:.5rem}"#;
 
 pub fn page(title: &str, body: &str) -> String {
@@ -174,15 +178,16 @@ pub fn ymdhms(secs: i64) -> String {
     format!("{} {:02}:{:02}:{:02}", ymd(secs), t / 3600, (t % 3600) / 60, t % 60)
 }
 
-pub fn account_login_page(realm_name: &str, slug: &str, error: Option<&str>, username: &str) -> String {
+pub fn account_login_page(realm_name: &str, slug: &str, error: Option<&str>, username: &str, csrf: &str) -> String {
     let mut b = format!("<h1>Your account</h1><p class=\"sub\">{}</p>", esc(realm_name));
     if let Some(e) = error {
         b.push_str(&format!("<div class=\"err\" role=\"alert\">{}</div>", esc(e)));
     }
     let _ = slug;
     b.push_str(&format!(
-        "<form method=\"post\" action=\"\"><label for=\"u\">Username</label><input id=\"u\" name=\"username\" value=\"{}\" autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\" required autofocus>\
+        "<form method=\"post\" action=\"\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label for=\"u\">Username</label><input id=\"u\" name=\"username\" value=\"{}\" autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\" required autofocus>\
 <label for=\"p\">Password</label><input id=\"p\" name=\"password\" type=\"password\" autocomplete=\"current-password\" required><button type=\"submit\">Sign in</button></form>",
+        esc(csrf),
         esc(username)
     ));
     shell("Your account", &b)

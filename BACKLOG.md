@@ -6,7 +6,7 @@ Planned, not implemented. Items are grouped, roughly in the order they should be
 
 1. **TOTP** with recovery codes; policy to require a second factor for password logins.
 2. **Shared state for multiple instances**: move throttle counters, WebAuthn challenges and console sessions into the database.
-3. CSRF protection on the login forms; configurable password policy and breached-password check.
+3. Configurable password policy and breached-password check.
 4. Master-key rotation (re-seal under a new key), KMS/HSM-backed sealing, and an emergency rotation that unpublishes the old key at once.
 5. Audit-flood protection (aggregate repeated failures instead of one row each) and configurable retention.
 6. Cache loaded signing keys instead of reading and decrypting them per request.

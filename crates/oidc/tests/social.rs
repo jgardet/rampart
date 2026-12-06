@@ -124,7 +124,7 @@ async fn up_token(State(m): State<Arc<Mock>>, Form(f): Form<HashMap<String, Stri
         Mode::Hs256 => {
             let mut h = Header::new(Algorithm::HS256);
             h.kid = Some("up-1".into());
-            encode(&h, &claims, &EncodingKey::from_secret(b"secret")).unwrap()
+            encode(&h, &claims, &EncodingKey::from_secret(b"secret").unwrap()).unwrap()
         }
         Mode::NoneAlg => format!("{}.{}.", B64.encode(r#"{"alg":"none","typ":"JWT"}"#), B64.encode(claims.to_string())),
         _ => encode(&h, &claims, &EncodingKey::from_ec_pem(m.pem.as_bytes()).unwrap()).unwrap(),
@@ -138,7 +138,7 @@ struct MockHttp {
 
 impl MockHttp {
     async fn call(&self, req: Request<Body>) -> Result<HttpResponse, String> {
-        let r = self.router.clone().oneshot(req).await.map_err(|e| e.to_string())?;
+        let r = self.router.clone().oneshot(req).await.expect("in-memory router is infallible");
         let status = r.status().as_u16();
         let body = r.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes().to_vec();
         Ok(HttpResponse { status, body })
@@ -473,6 +473,11 @@ async fn forged_or_invalid_id_tokens_are_rejected() {
         ("wrong issuer", Mode::Normal, json!({"iss": "https://evil.example"})),
         ("expired", Mode::Normal, json!({"exp": now() - 3600})),
         ("not yet valid", Mode::Normal, json!({"nbf": now() + 3600})),
+        ("wrongly typed nbf", Mode::Normal, json!({"nbf": "not-a-number"})),
+        ("wrongly typed exp", Mode::Normal, json!({"exp": "not-a-number"})),
+        ("wrongly typed aud", Mode::Normal, json!({"aud": 123})),
+        ("wrongly typed iss", Mode::Normal, json!({"iss": 123})),
+        ("wrongly typed sub", Mode::Normal, json!({"sub": 123})),
         ("wrong nonce", Mode::Normal, json!({"nonce": "not-mine"})),
         ("signed by another key", Mode::WrongKey, json!({})),
         ("HS256 with a guessed secret", Mode::Hs256, json!({})),
@@ -502,7 +507,7 @@ async fn forged_or_invalid_id_tokens_are_rejected() {
     assert!(env.store.find_identity("demo", "google", "g-123").unwrap().is_none());
     // the harness itself works
     assert_eq!(google_flow(&env, ok_google()).await.0, StatusCode::SEE_OTHER);
-    assert!(env.store.list_audit(Some("demo"), 100).unwrap().iter().filter(|e| e.action == "broker.failure").count() >= 9);
+    assert!(env.store.list_audit(Some("demo"), 100).unwrap().iter().filter(|e| e.action == "broker.failure").count() >= 14);
 }
 
 #[tokio::test]

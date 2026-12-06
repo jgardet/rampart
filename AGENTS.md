@@ -4,24 +4,30 @@ Rust workspace: OIDC identity provider. Crates: `cli` (binary `rampart`), `core`
 
 ## Build & test (this machine, Windows)
 
-Toolchain: rustup `stable-x86_64-pc-windows-gnu`. A C toolchain is required because
-`openssl = { features = ["vendored"] }` in `crates/oidc` compiles OpenSSL from source,
-and `windows-sys` needs `dlltool`.
-
-MSYS2 was installed via winget (`MSYS2.MSYS2`) with packages:
-`mingw-w64-x86_64-toolchain`, `mingw-w64-x86_64-make`, `perl`.
-
-`make` is provided as a copy of `mingw32-make.exe` at `C:\msys64\mingw64\bin\make.exe`
-(openssl-src invokes `make` on windows-gnu).
-
-Git's bundled perl lacks `Locale::Maketext::Simple`, so MSYS2 perl must come first on PATH.
-
-Commands:
+The native Rust toolchain is currently `stable-x86_64-pc-windows-msvc`; `/c/msys64` is absent.
+Because `openssl = { features = ["vendored"] }` in `crates/oidc` compiles OpenSSL from source,
+use the Linux Docker toolchain for normal verification rather than the native Windows toolchain:
 
 ```sh
-export PATH="/c/msys64/mingw64/bin:/c/msys64/usr/bin:$PATH"
-cargo build --workspace   # ~18 min cold (OpenSSL C build)
-cargo test --workspace    # 30 tests
+MSYS_NO_PATHCONV=1 docker run --rm \
+  -v /c/Work/research/rampart:/src -w /src \
+  -v rampart-cargo-registry:/usr/local/cargo/registry \
+  -v rampart-target-linux:/src/target \
+  rust:bookworm sh -c 'cargo test --workspace'
 ```
 
-Debug binary: `target/debug/rampart.exe` (large; slow first launch).
+The named volumes keep the cargo cache and Linux target directory out of the Windows `target/`.
+A cold build is slow because OpenSSL is compiled from C; incremental test runs are much faster.
+At the 2026-12-06 security-remediation commit this is 62 tests.
+
+For a scan/debug binary:
+
+```sh
+MSYS_NO_PATHCONV=1 docker run --rm \
+  -v /c/Work/research/rampart:/src -w /src \
+  -v rampart-cargo-registry:/usr/local/cargo/registry \
+  -v rampart-target-linux:/src/target \
+  rust:bookworm cargo build --bin rampart
+```
+
+The Linux binary is then `/target/debug/rampart` inside the `rampart-target-linux` volume.

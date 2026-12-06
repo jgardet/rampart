@@ -1,6 +1,7 @@
 //! OpenID Connect provider endpoints, wire-compatible with Keycloak's URL layout:
 //! `/realms/{realm}/protocol/openid-connect/{auth,token,certs,userinfo,revoke,token/introspect}`.
 mod authorize;
+mod csrf;
 mod broker;
 mod keys;
 mod limiter;
@@ -11,7 +12,7 @@ mod token;
 use axum::{
     extract::{ConnectInfo, Path, Request, State},
     middleware::{self, Next},
-    http::{header, StatusCode},
+    http::{header, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Router,
@@ -34,6 +35,8 @@ pub struct AppState {
     pub http: Arc<dyn upstream::UpstreamHttp>,
     pub(crate) upstream: upstream::UpstreamCache,
     pub(crate) broker: broker::Broker,
+    /// Signs pre-login CSRF tokens. Random per process; pre-login state is already per-instance.
+    pub(crate) csrf_secret: String,
 }
 
 /// Client IP as seen by the throttle; stamped on every request by `stamp_ip`.
@@ -56,9 +59,27 @@ async fn stamp_ip(State(st): State<Shared>, mut req: Request, next: Next) -> Res
     next.run(req).await
 }
 
+async fn harden_response(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    for (name, value) in [
+        ("x-content-type-options", "nosniff"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cross-origin-embedder-policy", "require-corp"),
+        ("cross-origin-resource-policy", "same-origin"),
+        ("permissions-policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), publickey-credentials-get=(self), publickey-credentials-create=(self)"),
+    ] {
+        let name = HeaderName::from_static(name);
+        if !h.contains_key(&name) {
+            h.insert(name, HeaderValue::from_static(value));
+        }
+    }
+    resp
+}
+
 impl AppState {
     pub fn new(store: Arc<dyn Store>, issuer_base: impl Into<String>, trust_proxy: bool) -> Self {
-        Self { store, issuer_base: issuer_base.into(), trust_proxy, master_key: None, limiter: limiter::Limiter::default(), ceremonies: passkey::Ceremonies::default(), http: Arc::new(upstream::ReqwestHttp::new()), upstream: upstream::UpstreamCache::default(), broker: broker::Broker::default() }
+        Self { store, issuer_base: issuer_base.into(), trust_proxy, master_key: None, limiter: limiter::Limiter::default(), ceremonies: passkey::Ceremonies::default(), http: Arc::new(upstream::ReqwestHttp::new()), upstream: upstream::UpstreamCache::default(), broker: broker::Broker::default(), csrf_secret: rampart_core::crypto::random_token(32) }
     }
     pub fn with_http(mut self, http: Arc<dyn upstream::UpstreamHttp>) -> Self {
         self.http = http;
@@ -100,6 +121,7 @@ pub fn router(state: Shared) -> Router {
         .route("/realms/:realm/broker/:alias/callback", get(broker::callback))
         .route("/realms/:realm/broker/:alias/link", post(broker::link))
         .layer(middleware::from_fn_with_state(state.clone(), stamp_ip))
+        .layer(middleware::from_fn(harden_response))
         .with_state(state)
 }
 

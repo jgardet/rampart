@@ -81,6 +81,57 @@ fn get(path: &str, bearer: Option<&str>) -> Request<Body> {
     b.body(Body::empty()).unwrap()
 }
 
+fn cookie_named(h: &HeaderMap, name: &str) -> String {
+    h.get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|c| {
+            let pair = c.split(';').next().unwrap();
+            pair.split_once('=').filter(|(k, _)| *k == name).map(|_| pair.to_string())
+        })
+        .unwrap_or_else(|| panic!("{name} cookie missing"))
+}
+
+fn hidden_input(body: &str, name: &str) -> String {
+    let needle = format!("name=\"{name}\" value=\"");
+    let i = body.find(&needle).unwrap_or_else(|| panic!("hidden input {name} missing")) + needle.len();
+    body[i..i + body[i..].find('"').unwrap()].to_string()
+}
+
+fn post_cookie(path: &str, body: String, cookie: Option<&str>) -> Request<Body> {
+    let mut b = Request::builder().method(Method::POST).uri(path).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, c);
+    }
+    b.body(Body::from(body)).unwrap()
+}
+
+fn login_form_body(auth: &[(&str, &str)], csrf: Option<&str>, user: &str, password: &str) -> String {
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    ser.extend_pairs(auth.iter().copied());
+    if let Some(c) = csrf {
+        ser.append_pair("csrf", c);
+    }
+    ser.append_pair("username", user);
+    ser.append_pair("password", password);
+    ser.finish()
+}
+
+/// Gets the rendered login form and returns the pre-auth cookie plus its CSRF token.
+async fn login_form_state(app: &Router, auth: &[(&str, &str)]) -> (String, String) {
+    let (s, h, body) = send(app, get(&format!("{BASE}/auth?{}", form(auth)), None)).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    (cookie_named(&h, "rampart_preauth"), hidden_input(&body, "csrf"))
+}
+
+async fn login_with_params(app: &Router, auth: &[(&str, &str)], user: &str, password: &str) -> (StatusCode, Option<String>, String, HeaderMap) {
+    let (preauth, csrf) = login_form_state(app, auth).await;
+    let body = login_form_body(auth, Some(&csrf), user, password);
+    let (s, h, body) = send(app, post_cookie(&format!("{BASE}/auth"), body, Some(&preauth))).await;
+    let loc = h.get(header::LOCATION).map(|v| v.to_str().unwrap().to_string());
+    (s, loc, body, h)
+}
+
 fn auth_pairs(challenge: &str) -> Vec<(&str, &str)> {
     vec![
         ("response_type", "code"),
@@ -95,11 +146,8 @@ fn auth_pairs(challenge: &str) -> Vec<(&str, &str)> {
 }
 
 async fn login(app: &Router, user: &str, password: &str) -> (StatusCode, Option<String>, String) {
-    let mut p = auth_pairs(CHALLENGE);
-    p.push(("username", user));
-    p.push(("password", password));
-    let (s, h, body) = send(app, post(&format!("{BASE}/auth"), form(&p), None)).await;
-    (s, h.get(header::LOCATION).map(|v| v.to_str().unwrap().to_string()), body)
+    let (s, loc, body, _) = login_with_params(app, &auth_pairs(CHALLENGE), user, password).await;
+    (s, loc, body)
 }
 
 fn query_of(loc: &str) -> HashMap<String, String> {
@@ -255,6 +303,39 @@ async fn full_flow() {
     assert_eq!(s, StatusCode::UNAUTHORIZED, "public clients may not introspect");
 }
 
+#[tokio::test]
+async fn password_login_requires_a_valid_csrf_token() {
+    let app = app();
+    let auth = auth_pairs(CHALLENGE);
+    let mut p = auth.clone();
+    p.push(("username", "alice"));
+    p.push(("password", "correct horse"));
+
+    // Neither a missing token nor a token separated from its browser cookie is accepted.
+    let (s, h, body) = send(&app, post(&format!("{BASE}/auth"), form(&p), None)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(h.get(header::LOCATION).is_none() && body.contains("sign-in form"));
+
+    let (preauth, csrf) = login_form_state(&app, &auth).await;
+    let (s, h, _) = send(&app, post_cookie(&format!("{BASE}/auth"), login_form_body(&auth, Some(&csrf), "alice", "correct horse"), None)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(h.get(header::LOCATION).is_none(), "token without its cookie must not produce a code");
+
+    let (s, _, _) = send(&app, post_cookie(&format!("{BASE}/auth"), login_form_body(&auth, Some("wrong"), "alice", "correct horse"), Some(&preauth))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Tokens are also bound to the exact authorization request that rendered the form.
+    let mut changed = auth.clone();
+    changed[4] = ("state", "other-state");
+    let (s, _, _) = send(&app, post_cookie(&format!("{BASE}/auth"), login_form_body(&changed, Some(&csrf), "alice", "correct horse"), Some(&preauth))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a token minted for one authorization request is not reusable for another");
+
+    // The untouched browser flow still succeeds.
+    let (s, loc, _, _) = login_with_params(&app, &auth, "alice", "correct horse").await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert!(loc.unwrap().contains("code="));
+}
+
 // ---------------------------------------------------------------------------------------------
 // SSO sessions, prompt handling, logout
 // ---------------------------------------------------------------------------------------------
@@ -270,10 +351,7 @@ fn auth_req(extra: &[(&str, &str)], cookie: Option<&str>) -> Request<Body> {
 }
 
 async fn login_with_cookie(app: &Router) -> (String, String) {
-    let mut p = auth_pairs(CHALLENGE);
-    p.push(("username", "alice"));
-    p.push(("password", "correct horse"));
-    let (s, h, _) = send(app, post(&format!("{BASE}/auth"), form(&p), None)).await;
+    let (s, _, _, h) = login_with_params(app, &auth_pairs(CHALLENGE), "alice", "correct horse").await;
     assert_eq!(s, StatusCode::SEE_OTHER);
     let sc = h.get(header::SET_COOKIE).expect("session cookie").to_str().unwrap().to_string();
     let cookie = sc.split(';').next().unwrap().to_string();
@@ -344,10 +422,7 @@ async fn failed_logins_are_throttled_before_password_check() {
         assert_eq!(s, StatusCode::UNAUTHORIZED);
     }
     // even the correct password is refused once the window is exhausted
-    let mut p = auth_pairs(CHALLENGE);
-    p.push(("username", "alice"));
-    p.push(("password", "correct horse"));
-    let (s, h, body) = send(&app, post(&format!("{BASE}/auth"), form(&p), None)).await;
+    let (s, _, body, h) = login_with_params(&app, &auth_pairs(CHALLENGE), "alice", "correct horse").await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
     assert!(h.get(header::LOCATION).is_none() && h.contains_key(header::RETRY_AFTER));
     assert!(body.contains("Too many failed attempts"));
@@ -413,9 +488,7 @@ async fn login_for_refresh(app: &Router, scope: &str, cookie: Option<&str>) -> (
             let mut p = auth_pairs(CHALLENGE);
             p.retain(|(k, _)| *k != "scope");
             p.push(("scope", scope));
-            p.push(("username", "alice"));
-            p.push(("password", "correct horse"));
-            let (_, h, _) = send(app, post(&format!("{BASE}/auth"), form(&p), None)).await;
+            let (_, _, _, h) = login_with_params(app, &p, "alice", "correct horse").await;
             let c = h[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
             (c, h[header::LOCATION].to_str().unwrap().to_string())
         }

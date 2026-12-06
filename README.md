@@ -13,10 +13,10 @@ described in YAML with a plan/apply workflow, and a server-rendered admin consol
   <img src="docs/login.png" alt="Sign-in page: password, passkey, Continue with Google and Microsoft" width="420">
 </p>
 
-> **Status: pre-1.0 and not security-reviewed.** It passes its own test suite (see [Verification](#verification))
-> but has had no external audit, no OpenID conformance run and no real-browser test. Do not put it in front of
-> real users before the items marked *Security* in the [backlog](BACKLOG.md) are done and someone independent
-> has reviewed it.
+> **Status: pre-1.0; internally security-tested, not independently reviewed.** It passes its own test suite and
+> the documented internal security scanlab in [.scanlab](.scanlab/) (see [Verification](#verification)), but has had
+> no external audit, no OpenID conformance run and no real-browser test. Before production use, finish the remaining
+> items marked *Security* in the [backlog](BACKLOG.md) and get an independent review.
 
 ## Highlights
 
@@ -333,6 +333,14 @@ Also `/realms/{realm}/.well-known/openid-configuration`, `/realms/{realm}/accoun
   logins or bad client secrets can exhaust the shared budget (40 per 15 minutes) and lock everyone out of login and `/token`.**
   Behind a proxy, set `--trust-proxy` and make sure the proxy overwrites `X-Forwarded-For`.
 - Back up the SQLite file with `sqlite3 rampart.db ".backup out.db"` (it holds users, hashes, signing keys and the audit log). Store the master key separately.
+- **Rebuild to patch the vendored TLS/OpenSSL stack.** Rampart compiles OpenSSL into the binary because `webauthn-rs`
+  and upstream-provider HTTPS use it. That keeps deployments self-contained, but it also means operating-system OpenSSL
+  updates do not patch a running Rampart binary. Before a release, check the locked `openssl-src` version
+  (`cargo tree -i openssl-src`), compare it with current OpenSSL security advisories, and update/rebuild/redeploy promptly
+  (for example `cargo update -p openssl-src` where the `openssl-sys` chain allows it). Rampart does not terminate TLS or
+  expose QUIC/DTLS itself; its main OpenSSL exposure is outbound social-login HTTPS and certificate/key parsing. If your
+  patch process requires distribution-managed OpenSSL instead, make that a deliberate build change and test WebAuthn and
+  social login against the resulting binary.
 - Single instance only for now: login throttling, passkey challenges and console sessions live in memory.
   A restart signs admin users out and resets throttles; SSO sessions and tokens survive (they are in the database).
 - Behind a proxy, WebAuthn requires the browser-visible origin to equal `--issuer-base`.
@@ -352,7 +360,7 @@ The `Store` trait is synchronous and backend-agnostic; a Postgres backend would 
 
 ## Verification
 
-`cargo test --workspace`: 59 tests, all passing at the time of writing.
+`cargo test --workspace`: 62 tests, all passing at the time of writing.
 
 - Core: PBKDF2 variants checked against vectors produced independently with Python's `hashlib`, PKCE RFC 7636 vector, spec validation, Keycloak importer.
 - OIDC end to end, against the real router: full code + PKCE flow with JWKS-verified ID token, code replay, wrong verifier, refresh rotation and family revocation, logout semantics, SSO and `prompt`, throttling, Keycloak hash upgrade.
@@ -362,6 +370,7 @@ The `Store` trait is synchronous and backend-agnostic; a Postgres backend would 
 - Client authentication: lockout after repeated bad secrets (right secret refused while locked, other clients unaffected), counter reset on success, per-IP budget for unknown clients.
 - Social login against a mock provider that checks the client secret, redirect URI and PKCE and can issue forged tokens: Google, Microsoft (tid+oid, unverified e-mail, tenant restriction) and generic OIDC; state binding and replay; forged audience, issuer, expiry, nonce, signature, HS256 and `alg: none`; linking only after password proof; domain restrictions; sealed provider secrets; admin console planning, validation, unlinking and cascade on user deletion.
 - The running binary was exercised over HTTP (apply, serve, admin console, deletion, static assets), and `ldd` shows no `libssl`/`libcrypto`. Key handling was also run on the real binary: plaintext start with warning, sealing at startup, rotation while serving, and the refusals for a wrong, missing and malformed master key.
+- Internal security scanlab: manual HTTP probes, a browser-shaped OIDC flow probe, and ZAP passive/active scans are preserved in [.scanlab](.scanlab/). The scan found no high-severity or active-scan exploit alerts; remaining findings and one deliberate OIDC `form-action` exception are explained there.
 
 **Not verified:** real Google or Microsoft sign-ins (see Social login specifics), real browsers (the passkey script has never run in one), hardware security keys, the OpenID
 conformance suite, behaviour under load, and anything on non-Linux platforms.

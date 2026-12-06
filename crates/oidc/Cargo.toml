@@ -16,7 +16,7 @@ tracing.workspace = true
 url.workspace = true
 base64.workspace = true
 rand.workspace = true
-jsonwebtoken = "9"
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
 webauthn-rs = "0.5"
 # webauthn-rs links OpenSSL; vendoring keeps the rampart binary self-contained (no libssl at runtime)

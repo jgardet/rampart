@@ -75,11 +75,59 @@ fn between<'a>(s: &'a str, a: &str, b: &str) -> &'a str {
     &s[i..i + s[i..].find(b).unwrap()]
 }
 
+fn cookie_named(h: &HeaderMap, name: &str) -> String {
+    h.get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|c| {
+            let pair = c.split(';').next().unwrap();
+            pair.split_once('=').filter(|(k, _)| *k == name).map(|_| pair.to_string())
+        })
+        .unwrap_or_else(|| panic!("{name} cookie missing"))
+}
+
+/// Fetches the admin sign-in page and returns its pre-auth cookie plus CSRF token.
+async fn admin_login_state(app: &Router) -> (String, String) {
+    let (s, h, page) = send(app, get("/admin/ui", None)).await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    (cookie_named(&h, "rampart_admin_preauth"), between(&page, "name=\"csrf\" value=\"", "\"").to_string())
+}
+
+async fn admin_login_with_state(app: &Router, preauth: &str, csrf: &str, token: &str) -> (StatusCode, HeaderMap, String) {
+    send(app, post("/admin/ui/login", &[("csrf", csrf), ("token", token)], Some(preauth))).await
+}
+
+/// Runs a browser-shaped OIDC password login and returns its status.
+async fn oidc_password_login(app: &Router, username: &str, password: &str) -> StatusCode {
+    let auth = [
+        ("response_type", "code"), ("client_id", "web"), ("redirect_uri", "http://localhost:3000/cb"),
+        ("code_challenge", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"), ("code_challenge_method", "S256"),
+    ];
+    let (s, h, page) = send(app, get(&format!("/realms/demo/protocol/openid-connect/auth?{}", form(&auth)), None)).await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    let preauth = cookie_named(&h, "rampart_preauth");
+    let csrf = between(&page, "name=\"csrf\" value=\"", "\"").to_string();
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    ser.extend_pairs(auth);
+    ser.append_pair("csrf", &csrf);
+    ser.append_pair("username", username);
+    ser.append_pair("password", password);
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/realms/demo/protocol/openid-connect/auth")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::COOKIE, preauth)
+        .body(Body::from(ser.finish()))
+        .unwrap();
+    send(app, req).await.0
+}
+
 /// Signs in and returns (cookie, csrf token).
 async fn sign_in(app: &Router) -> (String, String) {
-    let (s, h, _) = send(app, post("/admin/ui/login", &[("token", TOKEN)], None)).await;
+    let (preauth, login_csrf) = admin_login_state(app).await;
+    let (s, h, _) = admin_login_with_state(app, &preauth, &login_csrf, TOKEN).await;
     assert_eq!(s, StatusCode::SEE_OTHER);
-    let cookie = h[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+    let cookie = cookie_named(&h, "rampart_admin");
     let (_, _, page) = send(app, get("/admin/ui", Some(&cookie))).await;
     let csrf = between(&page, "name=\"csrf\" value=\"", "\"").to_string();
     (cookie, csrf)
@@ -94,11 +142,16 @@ async fn sign_in_gate_and_cookie_flags() {
     let (s, h, _) = send(&app, get("/admin/ui/realms/demo", None)).await;
     assert!(s == StatusCode::SEE_OTHER && h[header::LOCATION] == "/admin/ui", "protected pages redirect to sign-in");
 
-    let (s, h, b) = send(&app, post("/admin/ui/login", &[("token", "wrong")], None)).await;
+    // A cross-site post has no pre-authentication token and never reaches credential checking.
+    let (s, _, _) = send(&app, post("/admin/ui/login", &[("token", TOKEN)], None)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    let (preauth, login_csrf) = admin_login_state(&app).await;
+    let (s, h, b) = admin_login_with_state(&app, &preauth, &login_csrf, "wrong").await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     assert!(h.get(header::SET_COOKIE).is_none() && b.contains("not valid"));
 
-    let (s, h, _) = send(&app, post("/admin/ui/login", &[("token", TOKEN)], None)).await;
+    let (s, h, _) = admin_login_with_state(&app, &preauth, &login_csrf, TOKEN).await;
     assert_eq!(s, StatusCode::SEE_OTHER);
     let c = h[header::SET_COOKIE].to_str().unwrap();
     assert!(c.contains("HttpOnly") && c.contains("SameSite=Strict") && c.contains("Path=/admin"));
@@ -111,11 +164,12 @@ async fn sign_in_gate_and_cookie_flags() {
 #[tokio::test]
 async fn admin_login_is_throttled() {
     let (app, _) = setup();
+    let (preauth, login_csrf) = admin_login_state(&app).await;
     for _ in 0..10 {
-        let (s, _, _) = send(&app, post("/admin/ui/login", &[("token", "nope")], None)).await;
+        let (s, _, _) = admin_login_with_state(&app, &preauth, &login_csrf, "nope").await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
     }
-    let (s, h, _) = send(&app, post("/admin/ui/login", &[("token", TOKEN)], None)).await;
+    let (s, h, _) = admin_login_with_state(&app, &preauth, &login_csrf, TOKEN).await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "even the right token is refused while locked");
     assert!(h.get(header::SET_COOKIE).is_none());
 }
@@ -295,14 +349,8 @@ async fn new_realm_and_secret_rotation_take_effect() {
 async fn audit_trail_records_logins_and_admin_actions() {
     let (app, _) = setup();
     // realm login events come from the OIDC side
-    let q = [("response_type", "code"), ("client_id", "web"), ("redirect_uri", "http://localhost:3000/cb"),
-             ("code_challenge", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"), ("code_challenge_method", "S256")];
-    let mut ok = q.to_vec();
-    ok.extend([("username", "alice"), ("password", "correct horse")]);
-    let mut bad = q.to_vec();
-    bad.extend([("username", "alice\nforged line"), ("password", "wrong")]);
-    send(&app, post("/realms/demo/protocol/openid-connect/auth", &ok, None)).await;
-    send(&app, post("/realms/demo/protocol/openid-connect/auth", &bad, None)).await;
+    assert_eq!(oidc_password_login(&app, "alice", "correct horse").await, StatusCode::SEE_OTHER);
+    assert_eq!(oidc_password_login(&app, "alice\nforged line", "wrong").await, StatusCode::UNAUTHORIZED);
 
     let (cookie, csrf) = sign_in(&app).await;
     send(&app, post("/admin/ui/realms/demo/clients/svc/rotate", &[("csrf", &csrf)], Some(&cookie))).await;
@@ -367,11 +415,7 @@ async fn deleting_a_user_removes_everything_they_own() {
     let (_, h, _) = send(&app, post(&url, &[("csrf", &csrf)], Some(&cookie))).await;
     assert!(h[header::LOCATION].to_str().unwrap().contains("err=not-found"));
     // and the account can no longer sign in
-    let login = post("/realms/demo/protocol/openid-connect/auth", &[
-        ("response_type", "code"), ("client_id", "web"), ("redirect_uri", "http://localhost:3000/cb"),
-        ("code_challenge", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"), ("code_challenge_method", "S256"),
-        ("username", "bob"), ("password", "bobs password")], None);
-    assert_eq!(send(&app, login).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(oidc_password_login(&app, "bob", "bobs password").await, StatusCode::UNAUTHORIZED);
 
     let (_, _, b) = send(&app, get("/admin/ui/realms/demo/audit", Some(&cookie))).await;
     assert!(b.contains("user.delete"));
