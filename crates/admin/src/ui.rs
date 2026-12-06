@@ -416,15 +416,16 @@ async fn realm_page(State(st): State<Shared>, Path(realm): Path<String>, headers
             )
         };
         crow.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{uris}</td><td>{action}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{uris}</td><td>{action}</td></tr>",
             esc(&c.client_id),
-            if c.public { "public" } else { "confidential" }
+            if c.public { "public" } else { "confidential" },
+            esc(&c.id_token_signed_response_alg)
         ));
     }
     let ctable = if clients.is_empty() {
         "<p class=\"sub\">No clients. Add them in the Spec tab.</p>".to_string()
     } else {
-        format!("<table><tr><th>Client</th><th>Type</th><th>Redirect URIs</th><th></th></tr>{crow}</table>")
+        format!("<table><tr><th>Client</th><th>Type</th><th>ID-token alg</th><th>Redirect URIs</th><th></th></tr>{crow}</table>")
     };
     let mut urow = String::new();
     for u in users.iter().take(200) {
@@ -523,8 +524,9 @@ fn keys_section(st: &AdminState, rl: &Realm, csrf: &str) -> String {
             Some(_) => "retired, no longer published".to_string(),
         };
         rows.push_str(&format!(
-            "<tr><td>#{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td>#{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             k.id,
+            esc(&k.alg),
             ymdhms(k.created_at),
             esc(&status),
             if keyring::is_sealed(&k.pem) { "encrypted" } else { "<span class=\"pill off\">plaintext</span>" }
@@ -533,7 +535,7 @@ fn keys_section(st: &AdminState, rl: &Realm, csrf: &str) -> String {
     let table = if keys.is_empty() {
         "<p class=\"sub\">No key yet: one is created the first time the realm signs a token.</p>".to_string()
     } else {
-        format!("<table><tr><th>Key</th><th>Created (UTC)</th><th>Status</th><th>At rest</th></tr>{rows}</table>")
+        format!("<table><tr><th>Key</th><th>Algorithm</th><th>Created (UTC)</th><th>Status</th><th>At rest</th></tr>{rows}</table>")
     };
     format!(
         "<h2>Signing keys</h2>{table}<form method=\"post\" action=\"/admin/ui/realms/{}/keys/rotate\" class=\"mt075\">{}<button class=\"sm secondary\" type=\"submit\">Rotate signing key</button></form>",

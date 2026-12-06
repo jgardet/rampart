@@ -203,7 +203,7 @@ async fn list_clients(State(st): State<Shared>, Path(realm): Path<String>, h: He
         Err(r) => r,
         Ok(v) => Json(
             v.into_iter()
-                .map(|c| json!({"client_id": c.client_id, "public": c.public, "redirect_uris": c.redirect_uris}))
+                .map(|c| json!({"client_id": c.client_id, "public": c.public, "redirect_uris": c.redirect_uris, "id_token_signed_response_alg": c.id_token_signed_response_alg}))
                 .collect::<Vec<Value>>(),
         )
         .into_response(),
@@ -247,7 +247,7 @@ async fn list_keys_api(State(st): State<Shared>, Path(realm): Path<String>, h: H
         Err(r) => r,
         Ok(v) => Json(
             v.into_iter()
-                .map(|k| json!({"id": k.id, "created_at": k.created_at, "retired_at": k.retired_at, "encrypted": keyring::is_sealed(&k.pem)}))
+                .map(|k| json!({"id": k.id, "alg": k.alg, "created_at": k.created_at, "retired_at": k.retired_at, "encrypted": keyring::is_sealed(&k.pem)}))
                 .collect::<Vec<Value>>(),
         )
         .into_response(),

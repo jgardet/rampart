@@ -1,8 +1,10 @@
 //! Realm signing keys: generation, rotation and encryption at rest.
 //!
-//! Keys are P-256 (ES256). With a master key configured, every private key is stored sealed with
+//! Keys currently use P-256 (ES256); their algorithm is stored explicitly so other algorithms can
+//! coexist during migration. With a master key configured, every private key is stored sealed with
 //! ChaCha20-Poly1305, bound to its realm name as associated data so a ciphertext cannot be moved to
 //! another realm. Without one, keys are stored as plaintext PEM (and the server warns about it).
+use crate::model::SIGNING_ALG_ES256;
 use crate::store::Store;
 use base64::{engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chacha20poly1305::{
@@ -80,6 +82,15 @@ pub fn new_key_pem() -> Result<String, String> {
     sk.to_pkcs8_pem(LineEnding::LF).map(|z| z.to_string()).map_err(|e| e.to_string())
 }
 
+/// Generates key material for a supported signing algorithm. New algorithms must be added here
+/// deliberately rather than accepted as free-form names.
+pub fn new_key_pem_for(alg: &str) -> Result<String, String> {
+    match alg {
+        SIGNING_ALG_ES256 => new_key_pem(),
+        _ => Err(format!("unsupported signing algorithm '{alg}'")),
+    }
+}
+
 fn stored_form(master: Option<&MasterKey>, realm: &str, pem: &str) -> String {
     match master {
         Some(m) => seal(m, realm, pem),
@@ -91,6 +102,7 @@ fn stored_form(master: Option<&MasterKey>, realm: &str, pem: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct PlainKey {
     pub id: i64,
+    pub alg: String,
     pub pem: String,
     pub created_at: i64,
     pub retired_at: Option<i64>,
@@ -99,20 +111,41 @@ pub struct PlainKey {
 /// All keys of the realm, newest first, creating the first one on demand.
 pub fn load(store: &dyn Store, master: Option<&MasterKey>, realm: &str, now: i64) -> Result<Vec<PlainKey>, String> {
     let mut recs = store.list_keys(realm).map_err(|e| e.to_string())?;
-    if !recs.iter().any(|k| k.retired_at.is_none()) {
-        let pem = new_key_pem()?;
-        store.ensure_active_key(realm, &stored_form(master, realm, &pem), now).map_err(|e| e.to_string())?;
+    if !recs.iter().any(|k| k.retired_at.is_none() && k.alg == SIGNING_ALG_ES256) {
+        let pem = new_key_pem_for(SIGNING_ALG_ES256)?;
+        store.ensure_active_key(realm, SIGNING_ALG_ES256, &stored_form(master, realm, &pem), now).map_err(|e| e.to_string())?;
         recs = store.list_keys(realm).map_err(|e| e.to_string())?;
     }
     recs.into_iter()
-        .map(|k| Ok(PlainKey { id: k.id, pem: open(master, realm, &k.pem)?, created_at: k.created_at, retired_at: k.retired_at }))
+        .map(|k| Ok(PlainKey { id: k.id, alg: k.alg, pem: open(master, realm, &k.pem)?, created_at: k.created_at, retired_at: k.retired_at }))
         .collect()
 }
 
-/// Retires the active key and starts a new one. The old key stays published until tokens signed with it expire.
+/// Retires the active ES256 key and starts a new one. The old key stays published until tokens signed with it expire.
 pub fn rotate(store: &dyn Store, master: Option<&MasterKey>, realm: &str, now: i64) -> Result<(), String> {
-    let pem = new_key_pem()?;
-    store.rotate_key(realm, &stored_form(master, realm, &pem), now).map_err(|e| e.to_string())
+    rotate_alg(store, master, realm, SIGNING_ALG_ES256, now)
+}
+
+/// Retires the active key of one algorithm and starts a new key of the same algorithm.
+pub fn rotate_alg(store: &dyn Store, master: Option<&MasterKey>, realm: &str, alg: &str, now: i64) -> Result<(), String> {
+    let pem = new_key_pem_for(alg)?;
+    store.rotate_key(realm, alg, &stored_form(master, realm, &pem), now).map_err(|e| e.to_string())
+}
+
+/// Emergency compromise response. If the key is active, a replacement of the same algorithm is
+/// rotated in first; the compromised key is then deleted so it immediately leaves JWKS. Tokens
+/// already signed by it stop verifying before their natural expiry: that is deliberate.
+pub fn revoke_key(store: &dyn Store, master: Option<&MasterKey>, realm: &str, key_id: i64, now: i64) -> Result<(), String> {
+    let keys = store.list_keys(realm).map_err(|e| e.to_string())?;
+    let key = keys.iter().find(|k| k.id == key_id).ok_or_else(|| format!("realm '{realm}' has no signing key #{key_id}"))?;
+    if key.retired_at.is_none() {
+        rotate_alg(store, master, realm, &key.alg, now)?;
+    }
+    if store.delete_key(realm, key_id).map_err(|e| e.to_string())? {
+        Ok(())
+    } else {
+        Err(format!("signing key #{key_id} disappeared while being revoked"))
+    }
 }
 
 /// Rotates every realm whose active key is at least `max_age_secs` old. Returns the realms rotated.
@@ -120,11 +153,15 @@ pub fn rotate_due(store: &dyn Store, master: Option<&MasterKey>, max_age_secs: i
     let mut done = Vec::new();
     for r in store.list_realms().map_err(|e| e.to_string())? {
         let keys = store.list_keys(&r.name).map_err(|e| e.to_string())?;
-        if let Some(active) = keys.iter().find(|k| k.retired_at.is_none()) {
+        let mut rotated = false;
+        for active in keys.iter().filter(|k| k.retired_at.is_none()) {
             if now - active.created_at >= max_age_secs {
-                rotate(store, master, &r.name, now)?;
-                done.push(r.name);
+                rotate_alg(store, master, &r.name, &active.alg, now)?;
+                rotated = true;
             }
+        }
+        if rotated {
+            done.push(r.name);
         }
     }
     Ok(done)

@@ -168,8 +168,12 @@ fn jwks_age(cache: &UpstreamCache, uri: &str) -> Option<i64> {
 }
 
 fn pick_key<'a>(keys: &'a [Value], kid: Option<&str>, alg: Algorithm) -> Option<&'a Value> {
-    let want_kty = if alg == Algorithm::RS256 { "RSA" } else { "EC" };
-    let ok = |k: &&Value| k.get("kty").and_then(Value::as_str) == Some(want_kty) && k.get("use").and_then(Value::as_str).map_or(true, |u| u == "sig");
+    let (want_kty, want_alg) = if alg == Algorithm::RS256 { ("RSA", "RS256") } else { ("EC", "ES256") };
+    let ok = |k: &&Value| {
+        k.get("kty").and_then(Value::as_str) == Some(want_kty)
+            && k.get("use").and_then(Value::as_str).is_none_or(|u| u == "sig")
+            && k.get("alg").and_then(Value::as_str).is_none_or(|a| a == want_alg)
+    };
     match kid {
         Some(kid) => keys.iter().filter(ok).find(|k| k.get("kid").and_then(Value::as_str) == Some(kid)),
         None => {
@@ -274,7 +278,23 @@ pub async fn verify_id_token(
 
 #[cfg(test)]
 mod tests {
-    use super::check_url;
+    use super::{check_url, pick_key};
+    use jsonwebtoken::Algorithm;
+    use serde_json::json;
+
+    #[test]
+    fn jwks_selection_ignores_unknown_keys_and_enforces_declared_alg() {
+        let keys = vec![
+            json!({"kty":"AKP","alg":"ML-DSA-65","kid":"pq","use":"sig"}),
+            json!({"kty":"EC","crv":"P-256","alg":"RS256","kid":"wrong-alg","use":"sig"}),
+            json!({"kty":"EC","crv":"P-256","alg":"ES256","kid":"right","use":"sig"}),
+            json!({"kty":"EC","crv":"P-256","kid":"implicit","use":"sig"}),
+        ];
+        assert!(pick_key(&keys, Some("pq"), Algorithm::ES256).is_none(), "unknown key types are ignored");
+        assert!(pick_key(&keys, Some("wrong-alg"), Algorithm::ES256).is_none(), "conflicting JWK alg is not accepted");
+        assert_eq!(pick_key(&keys, Some("right"), Algorithm::ES256).unwrap()["kid"], "right");
+        assert_eq!(pick_key(&keys, Some("implicit"), Algorithm::ES256).unwrap()["kid"], "implicit", "alg remains optional in JWK for compatibility");
+    }
 
     #[test]
     fn only_https_or_localhost_is_contacted() {

@@ -4,7 +4,7 @@ use axum::{
     http::{header, HeaderMap, Method, Request, StatusCode},
     Router,
 };
-use base64::{engine::general_purpose::STANDARD, Engine};
+use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}, Engine};
 use http_body_util::BodyExt;
 use rampart_core::keyring::{self, MasterKey};
 use rampart_core::spec::{apply, RealmSpec};
@@ -77,6 +77,115 @@ async fn active(app: &Router, token: &str) -> bool {
     let (s, _, b) = send(app, form_post(&format!("{BASE}/token/introspect"), &basic("svc", "svc-secret"), &format!("token={token}"))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     serde_json::from_str::<Value>(&b).unwrap()["active"].as_bool().unwrap()
+}
+
+#[tokio::test]
+async fn emergency_key_revoke_replaces_the_active_key_and_unpublishes_it_immediately() {
+    let store = store();
+    let app = app_for(&store, None);
+    let old_token = access_token(&app).await;
+    let old_kid = kid_of(&old_token);
+    let old_id = store
+        .list_keys("demo")
+        .unwrap()
+        .into_iter()
+        .find(|k| k.retired_at.is_none())
+        .unwrap()
+        .id;
+
+    keyring::revoke_key(store.as_ref(), None, "demo", old_id, crypto::now()).unwrap();
+
+    assert!(
+        !active(&app, &old_token).await,
+        "compromise response deliberately invalidates tokens signed by the removed key"
+    );
+    let kids = jwks_kids(&app).await;
+    assert_eq!(kids.len(), 1, "the replacement is the only published key");
+    assert!(
+        !kids.contains(&old_kid),
+        "removed key must leave the JWKS immediately"
+    );
+    let new_token = access_token(&app).await;
+    assert!(
+        active(&app, &new_token).await,
+        "the realm keeps signing with its replacement key"
+    );
+    assert_ne!(kid_of(&new_token), old_kid);
+}
+
+fn with_header_alg(token: &str, alg: &str) -> String {
+    let parts = token.split('.').collect::<Vec<_>>();
+    let mut h: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
+    h["alg"] = serde_json::json!(alg);
+    format!(
+        "{}.{}.{}",
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&h).unwrap()),
+        parts[1],
+        parts[2]
+    )
+}
+
+#[tokio::test]
+async fn algorithm_substitution_and_alg_none_are_rejected() {
+    let store = store();
+    let app = app_for(&store, None);
+    let token = access_token(&app).await;
+    assert!(active(&app, &token).await);
+    for alg in ["none", "RS256", "HS256"] {
+        let forged = with_header_alg(&token, alg);
+        assert!(
+            !active(&app, &forged).await,
+            "alg substitution to {alg} must fail"
+        );
+    }
+}
+
+#[tokio::test]
+async fn jwks_and_discovery_carry_explicit_algorithm_metadata() {
+    let store = store();
+    let app = app_for(&store, None);
+    access_token(&app).await;
+    let (s, _, body) = send(
+        &app,
+        Request::builder()
+            .uri(format!("{BASE}/certs"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let jwks: Value = serde_json::from_str(&body).unwrap();
+    assert!(jwks["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|k| k["alg"] == "ES256"));
+    let first = &jwks["keys"][0];
+    let legacy_kid_input = format!(
+        "{}.{}",
+        first["x"].as_str().unwrap(),
+        first["y"].as_str().unwrap()
+    );
+    assert_eq!(
+        first["kid"].as_str().unwrap(),
+        &crypto::sha256_b64(&legacy_kid_input)[..16],
+        "ES256 key ids keep the pre-migration derivation so upgrade does not invalidate tokens"
+    );
+
+    let (s, _, body) = send(
+        &app,
+        Request::builder()
+            .uri("/realms/demo/.well-known/openid-configuration")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let discovery: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        discovery["id_token_signing_alg_values_supported"],
+        serde_json::json!(["ES256"])
+    );
 }
 
 #[tokio::test]

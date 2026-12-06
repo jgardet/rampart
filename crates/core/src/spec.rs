@@ -75,6 +75,9 @@ pub struct ClientSpec {
     pub public: bool,
     #[serde(default)]
     pub redirect_uris: Vec<String>,
+    /// OIDC `id_token_signed_response_alg`. Omit to keep the stored value (or the ES256 default for a new client).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_token_signed_response_alg: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -212,6 +215,11 @@ impl RealmSpec {
             if c.public && c.redirect_uris.is_empty() {
                 p.push(format!("client '{}': public clients need at least one redirect URI", c.client_id));
             }
+            if let Some(alg) = &c.id_token_signed_response_alg {
+                if !signing_alg_supported(alg) {
+                    p.push(format!("client '{}': id_token_signed_response_alg '{alg}' is not supported (currently only ES256)", c.client_id));
+                }
+            }
             for u in &c.redirect_uris {
                 if let Some(msg) = redirect_uri_problem(u) {
                     p.push(format!("client '{}': {msg}", c.client_id));
@@ -309,7 +317,13 @@ pub fn export(store: &dyn Store, realm: &str) -> Result<Option<RealmSpec>, Store
         clients: store
             .list_clients(realm)?
             .into_iter()
-            .map(|c| ClientSpec { client_id: c.client_id, secret: None, public: c.public, redirect_uris: c.redirect_uris })
+            .map(|c| ClientSpec {
+                client_id: c.client_id,
+                secret: None,
+                public: c.public,
+                redirect_uris: c.redirect_uris,
+                id_token_signed_response_alg: (c.id_token_signed_response_alg != DEFAULT_SIGNING_ALG).then_some(c.id_token_signed_response_alg),
+            })
             .collect(),
         users: store
             .list_users(realm)?
@@ -402,12 +416,18 @@ pub fn apply_with(store: &dyn Store, spec: &RealmSpec, dry_run: bool, master: Op
             problems.push(format!("client '{}': confidential clients need a secret", c.client_id));
             continue;
         }
+        let signing_alg = c
+            .id_token_signed_response_alg
+            .clone()
+            .or_else(|| existing.as_ref().map(|e| e.id_token_signed_response_alg.clone()))
+            .unwrap_or_else(|| DEFAULT_SIGNING_ALG.to_string());
         let want = Client {
             realm: spec.realm.clone(),
             client_id: c.client_id.clone(),
             secret_hash,
             redirect_uris: c.redirect_uris.clone(),
             public: c.public,
+            id_token_signed_response_alg: signing_alg,
         };
         let res = format!("client {}", c.client_id);
         match &existing {
@@ -422,6 +442,9 @@ pub fn apply_with(store: &dyn Store, spec: &RealmSpec, dry_run: bool, master: Op
                 }
                 if e.secret_hash != want.secret_hash {
                     f.push("secret");
+                }
+                if e.id_token_signed_response_alg != want.id_token_signed_response_alg {
+                    f.push("id_token_signed_response_alg");
                 }
                 if f.is_empty() {
                     out.push(change(Action::Unchanged, res, f));
@@ -596,6 +619,38 @@ users:
         match spec.validate() {
             Err(SpecError::Invalid(p)) => assert!(p.len() >= 5, "{p:?}"),
             _ => panic!("expected problems"),
+        }
+    }
+
+    #[test]
+    fn client_signing_algorithm_is_a_strict_allowlist() {
+        let good = RealmSpec::from_yaml(
+            r#"
+realm: demo
+clients:
+  - client_id: web
+    public: true
+    redirect_uris: ["https://app.example/cb"]
+    id_token_signed_response_alg: ES256
+"#,
+        )
+        .unwrap();
+        good.validate().unwrap();
+
+        let bad = RealmSpec::from_yaml(
+            r#"
+realm: demo
+clients:
+  - client_id: web
+    public: true
+    redirect_uris: ["https://app.example/cb"]
+    id_token_signed_response_alg: none
+"#,
+        )
+        .unwrap();
+        match bad.validate() {
+            Err(SpecError::Invalid(p)) => assert!(p.iter().any(|m| m.contains("id_token_signed_response_alg")), "{p:?}"),
+            _ => panic!("unsupported signing algorithm must be rejected"),
         }
     }
 

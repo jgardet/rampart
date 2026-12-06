@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS realms(
 CREATE TABLE IF NOT EXISTS clients(
   realm TEXT NOT NULL, client_id TEXT NOT NULL, secret_hash TEXT,
   redirect_uris TEXT NOT NULL, public INTEGER NOT NULL,
+  id_token_signed_response_alg TEXT NOT NULL DEFAULT 'ES256',
   PRIMARY KEY(realm, client_id));
 CREATE TABLE IF NOT EXISTS users(
   id TEXT PRIMARY KEY, realm TEXT NOT NULL, username TEXT NOT NULL, email TEXT,
@@ -57,8 +58,8 @@ CREATE TABLE IF NOT EXISTS federated_identities(
   email TEXT, created_at INTEGER NOT NULL, last_login INTEGER, PRIMARY KEY(realm, alias, subject));
 CREATE INDEX IF NOT EXISTS federated_user ON federated_identities(realm, user_id);
 CREATE TABLE IF NOT EXISTS realm_keys(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, realm TEXT NOT NULL, pem TEXT NOT NULL,
-  created_at INTEGER NOT NULL, retired_at INTEGER);
+  id INTEGER PRIMARY KEY AUTOINCREMENT, realm TEXT NOT NULL, alg TEXT NOT NULL DEFAULT 'ES256',
+  pem TEXT NOT NULL, created_at INTEGER NOT NULL, retired_at INTEGER);
 CREATE INDEX IF NOT EXISTS realm_keys_realm ON realm_keys(realm);
 ";
 
@@ -76,6 +77,8 @@ impl SqliteStore {
             ("refresh_tokens", "used", "INTEGER NOT NULL DEFAULT 0"),
             ("refresh_tokens", "sid", "TEXT"),
             ("auth_codes", "sid", "TEXT"),
+            ("clients", "id_token_signed_response_alg", "TEXT NOT NULL DEFAULT 'ES256'"),
+            ("realm_keys", "alg", "TEXT NOT NULL DEFAULT 'ES256'"),
         ] {
             if has(t, col)? == Some(false) {
                 conn.execute(&format!("ALTER TABLE {t} ADD COLUMN {col} {ddl}"), []).map_err(e)?;
@@ -90,7 +93,7 @@ impl SqliteStore {
         if legacy > 0 {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
             conn.execute(
-                "INSERT INTO realm_keys(realm,pem,created_at) SELECT realm,pem,?1 FROM signing_keys WHERE realm NOT IN (SELECT realm FROM realm_keys)",
+                "INSERT INTO realm_keys(realm,alg,pem,created_at) SELECT realm,'ES256',pem,?1 FROM signing_keys WHERE realm NOT IN (SELECT realm FROM realm_keys)",
                 [now],
             )
             .map_err(e)?;
@@ -111,6 +114,7 @@ fn client_row(r: &Row) -> rusqlite::Result<Client> {
         secret_hash: r.get(2)?,
         redirect_uris: serde_json::from_str(&uris).unwrap_or_default(),
         public: r.get::<_, i64>(4)? != 0,
+        id_token_signed_response_alg: r.get(5)?,
     })
 }
 
@@ -156,7 +160,7 @@ fn fed_row(r: &Row) -> rusqlite::Result<FederatedIdentity> {
 }
 
 const USER_COLS: &str = "id, realm, username, email, password_hash, enabled";
-const CLIENT_COLS: &str = "realm, client_id, secret_hash, redirect_uris, public";
+const CLIENT_COLS: &str = "realm, client_id, secret_hash, redirect_uris, public, id_token_signed_response_alg";
 
 impl Store for SqliteStore {
     fn list_realms(&self) -> StoreResult<Vec<Realm>> {
@@ -238,9 +242,9 @@ impl Store for SqliteStore {
         let uris = serde_json::to_string(&c.redirect_uris).map_err(|x| StoreError(x.to_string()))?;
         self.c()
             .execute(
-                "INSERT INTO clients(realm,client_id,secret_hash,redirect_uris,public) VALUES(?1,?2,?3,?4,?5)
-                 ON CONFLICT(realm,client_id) DO UPDATE SET secret_hash=?3, redirect_uris=?4, public=?5",
-                params![c.realm, c.client_id, c.secret_hash, uris, c.public as i64],
+                "INSERT INTO clients(realm,client_id,secret_hash,redirect_uris,public,id_token_signed_response_alg) VALUES(?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(realm,client_id) DO UPDATE SET secret_hash=?3, redirect_uris=?4, public=?5, id_token_signed_response_alg=?6",
+                params![c.realm, c.client_id, c.secret_hash, uris, c.public as i64, c.id_token_signed_response_alg],
             )
             .map(|_| ())
             .map_err(e)
@@ -421,38 +425,42 @@ impl Store for SqliteStore {
     fn list_keys(&self, realm: &str) -> StoreResult<Vec<KeyRecord>> {
         let c = self.c();
         let mut st = c
-            .prepare("SELECT id,realm,pem,created_at,retired_at FROM realm_keys WHERE realm=?1 ORDER BY id DESC")
+            .prepare("SELECT id,realm,alg,pem,created_at,retired_at FROM realm_keys WHERE realm=?1 ORDER BY id DESC")
             .map_err(e)?;
         let rows = st
             .query_map([realm], |r| {
-                Ok(KeyRecord { id: r.get(0)?, realm: r.get(1)?, pem: r.get(2)?, created_at: r.get(3)?, retired_at: r.get(4)? })
+                Ok(KeyRecord { id: r.get(0)?, realm: r.get(1)?, alg: r.get(2)?, pem: r.get(3)?, created_at: r.get(4)?, retired_at: r.get(5)? })
             })
             .map_err(e)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(e)
     }
 
-    fn ensure_active_key(&self, realm: &str, candidate_pem: &str, now: i64) -> StoreResult<()> {
+    fn ensure_active_key(&self, realm: &str, alg: &str, candidate_pem: &str, now: i64) -> StoreResult<()> {
         let mut c = self.c();
         let tx = c.transaction().map_err(e)?;
         let active: i64 = tx
-            .query_row("SELECT count(*) FROM realm_keys WHERE realm=?1 AND retired_at IS NULL", [realm], |r| r.get(0))
+            .query_row("SELECT count(*) FROM realm_keys WHERE realm=?1 AND alg=?2 AND retired_at IS NULL", params![realm, alg], |r| r.get(0))
             .map_err(e)?;
         if active == 0 {
-            tx.execute("INSERT INTO realm_keys(realm,pem,created_at) VALUES(?1,?2,?3)", params![realm, candidate_pem, now]).map_err(e)?;
+            tx.execute("INSERT INTO realm_keys(realm,alg,pem,created_at) VALUES(?1,?2,?3,?4)", params![realm, alg, candidate_pem, now]).map_err(e)?;
         }
         tx.commit().map_err(e)
     }
 
-    fn rotate_key(&self, realm: &str, new_pem: &str, now: i64) -> StoreResult<()> {
+    fn rotate_key(&self, realm: &str, alg: &str, new_pem: &str, now: i64) -> StoreResult<()> {
         let mut c = self.c();
         let tx = c.transaction().map_err(e)?;
-        tx.execute("UPDATE realm_keys SET retired_at=?2 WHERE realm=?1 AND retired_at IS NULL", params![realm, now]).map_err(e)?;
-        tx.execute("INSERT INTO realm_keys(realm,pem,created_at) VALUES(?1,?2,?3)", params![realm, new_pem, now]).map_err(e)?;
+        tx.execute("UPDATE realm_keys SET retired_at=?3 WHERE realm=?1 AND alg=?2 AND retired_at IS NULL", params![realm, alg, now]).map_err(e)?;
+        tx.execute("INSERT INTO realm_keys(realm,alg,pem,created_at) VALUES(?1,?2,?3,?4)", params![realm, alg, new_pem, now]).map_err(e)?;
         tx.commit().map_err(e)
     }
 
     fn set_key_pem(&self, id: i64, pem: &str) -> StoreResult<()> {
         self.c().execute("UPDATE realm_keys SET pem=?2 WHERE id=?1", params![id, pem]).map(|_| ()).map_err(e)
+    }
+
+    fn delete_key(&self, realm: &str, id: i64) -> StoreResult<bool> {
+        self.c().execute("DELETE FROM realm_keys WHERE realm=?1 AND id=?2", params![realm, id]).map(|n| n > 0).map_err(e)
     }
 
     fn add_passkey(&self, p: &PasskeyRecord) -> StoreResult<()> {

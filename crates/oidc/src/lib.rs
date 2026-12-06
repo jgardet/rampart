@@ -17,7 +17,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use rampart_core::Store;
+use rampart_core::{model::{signing_alg_supported, DEFAULT_SIGNING_ALG}, Store};
 use serde_json::{json, Value};
 use std::{net::SocketAddr, sync::Arc};
 
@@ -145,6 +145,17 @@ async fn discovery(State(st): State<Shared>, Path(realm): Path<String>) -> Respo
         Ok(None) => return json_nostore(StatusCode::NOT_FOUND, json!({"error":"realm_not_found"})),
         Err(e) => return internal(e),
     }
+    let mut signing_algs = vec![DEFAULT_SIGNING_ALG.to_string()];
+    match st.store.list_keys(&realm) {
+        Ok(keys) => {
+            for alg in keys.iter().filter(|k| k.retired_at.is_none()).map(|k| k.alg.as_str()) {
+                if signing_alg_supported(alg) && !signing_algs.iter().any(|a| a == alg) {
+                    signing_algs.push(alg.to_string());
+                }
+            }
+        }
+        Err(e) => return internal(e),
+    }
     let iss = st.issuer(&realm);
     let p = format!("{iss}/protocol/openid-connect");
     axum::Json(json!({
@@ -160,7 +171,7 @@ async fn discovery(State(st): State<Shared>, Path(realm): Path<String>) -> Respo
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
         "subject_types_supported": ["public"],
-        "id_token_signing_alg_values_supported": ["ES256"],
+        "id_token_signing_alg_values_supported": signing_algs,
         "scopes_supported": ["openid", "profile", "email", "offline_access"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
         "code_challenge_methods_supported": ["S256"],

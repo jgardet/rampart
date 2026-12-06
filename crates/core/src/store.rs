@@ -56,13 +56,16 @@ pub trait Store: Send + Sync {
     fn delete_family(&self, family: &str) -> StoreResult<()>;
     fn delete_refresh_by_session(&self, sid: &str) -> StoreResult<()>;
 
-    /// All keys of a realm, newest first. The active key is the one with `retired_at == None`.
+    /// All keys of a realm, newest first. Each algorithm has at most one active key (`retired_at == None`).
     fn list_keys(&self, realm: &str) -> StoreResult<Vec<KeyRecord>>;
-    /// Inserts `candidate_pem` as the active key unless the realm already has one (race-safe).
-    fn ensure_active_key(&self, realm: &str, candidate_pem: &str, now: i64) -> StoreResult<()>;
-    /// Atomically retires the active key (at `now`) and inserts `new_pem` as the new active key.
-    fn rotate_key(&self, realm: &str, new_pem: &str, now: i64) -> StoreResult<()>;
+    /// Inserts `candidate_pem` as the active key for `alg` unless the realm already has one (race-safe).
+    fn ensure_active_key(&self, realm: &str, alg: &str, candidate_pem: &str, now: i64) -> StoreResult<()>;
+    /// Atomically retires the active key of `alg` (at `now`) and inserts `new_pem` as the new active key.
+    fn rotate_key(&self, realm: &str, alg: &str, new_pem: &str, now: i64) -> StoreResult<()>;
     fn set_key_pem(&self, id: i64, pem: &str) -> StoreResult<()>;
+    /// Deletes one stored key. Intended for emergency compromise response: callers rotate an active
+    /// key first, then remove it so it immediately disappears from JWKS.
+    fn delete_key(&self, realm: &str, id: i64) -> StoreResult<bool>;
 
     fn add_passkey(&self, p: &PasskeyRecord) -> StoreResult<()>;
     fn list_passkeys(&self, realm: &str, user_id: &str) -> StoreResult<Vec<PasskeyRecord>>;

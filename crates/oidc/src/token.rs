@@ -207,7 +207,7 @@ fn issue(
                 preferred_username: u.username.clone(),
                 email: if has_scope(scope, "email") { u.email.clone() } else { None },
             };
-            resp["id_token"] = json!(key.sign(&id).map_err(ierr)?);
+            resp["id_token"] = json!(key.sign_alg(&client.id_token_signed_response_alg, &id).map_err(ierr)?);
         }
         if with_refresh {
             let rt = crypto::random_token(32);

@@ -1,3 +1,12 @@
+pub const SIGNING_ALG_ES256: &str = "ES256";
+pub const DEFAULT_SIGNING_ALG: &str = SIGNING_ALG_ES256;
+
+/// Strict allowlist of token-signing algorithms Rampart can currently produce. Keep this
+/// deliberately small; adding an algorithm requires key generation, JOSE and validation support.
+pub fn signing_alg_supported(alg: &str) -> bool {
+    alg == SIGNING_ALG_ES256
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Realm {
     pub name: String,
@@ -14,6 +23,8 @@ pub struct Client {
     pub secret_hash: Option<String>,
     pub redirect_uris: Vec<String>,
     pub public: bool,
+    /// OIDC `id_token_signed_response_alg`. Access tokens always use the realm's active ES256 key for now.
+    pub id_token_signed_response_alg: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -85,9 +96,11 @@ pub struct AuditEvent {
 pub struct KeyRecord {
     pub id: i64,
     pub realm: String,
+    /// JOSE signing algorithm (`ES256` today). Stored with the key so algorithms can coexist and migrate independently.
+    pub alg: String,
     pub pem: String,
     pub created_at: i64,
-    /// `None` for the single active key; retired keys stay published until their tokens have expired.
+    /// `None` for the active key of this algorithm; retired keys stay published until their tokens have expired.
     pub retired_at: Option<i64>,
 }
 

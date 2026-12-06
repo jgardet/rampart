@@ -114,6 +114,7 @@ clients:
   - client_id: web
     public: true                 # public clients: no secret, at least one redirect URI
     redirect_uris: ["https://app.example.com/cb"]
+    id_token_signed_response_alg: ES256  # optional; ES256 only today, omit to keep/default
   - client_id: backend
     secret: s3cr3t               # confidential client; omit to keep the stored secret
     redirect_uris: []            # may be empty if it only uses client_credentials
@@ -264,10 +265,14 @@ identity_providers:
 
 ## Signing keys
 
-- Each realm signs with one active ES256 (P-256) key. A key is created the first time the realm needs one.
+- Each realm signs with one active ES256 (P-256) key. A key is created the first time the realm needs one. Keys store
+  their signing algorithm explicitly so future algorithms can coexist and rotate independently.
 - **Rotation** (scheduled after `--key-rotation-days`, or from the console, the API, or `rampart rotate-keys`) starts a new
   key and retires the old one. A retired key keeps verifying and stays in the JWKS for the realm's access-token lifetime
   plus five minutes, then disappears (and is deleted from the database after 90 days). Tokens are matched to their key by `kid`.
+- **Compromise response:** `rampart revoke-key --realm R --key-id N --yes` rotates in a replacement when the key is active
+  and removes the compromised key immediately. Unlike normal rotation, already issued tokens signed by that key stop
+  verifying at once. Use normal rotation for routine hygiene and revocation only when immediate invalidation is required.
 - **Encryption at rest:** with `RAMPART_MASTER_KEY` set, every private key is stored as `enc:v1:...`
   (ChaCha20-Poly1305, fresh nonce, the realm name as associated data so a ciphertext cannot be moved to another realm).
   Plaintext keys from earlier versions are sealed at the next start. Without a master key the server starts but warns.
@@ -293,7 +298,8 @@ identity_providers:
 | `--key-rotation-days` | `RAMPART_KEY_ROTATION_DAYS` | `90` | Rotate a realm's signing key when it is this old (`0` = never) |
 
 Other commands: `rampart apply FILE [--db] [--dry-run]`, `rampart import-keycloak FILES... [--realm-name N] [-o FILE]`,
-`rampart generate-master-key`, `rampart rotate-keys [--realm R] [--db FILE]` (works while the server runs).
+`rampart generate-master-key`, `rampart rotate-keys [--realm R] [--algorithm ES256] [--db FILE]`,
+`rampart revoke-key --realm R --key-id N --yes [--db FILE]` (key commands work while the server runs).
 Logging uses `RUST_LOG` (default `info`).
 
 ## HTTP endpoints
@@ -327,20 +333,25 @@ Also `/realms/{realm}/.well-known/openid-configuration`, `/realms/{realm}/accoun
 ## Deployment notes
 
 - **Run it behind a TLS-terminating reverse proxy** and set `--issuer-base https://id.example.com`. Cookies get the
-  `Secure` flag only when the issuer URL is `https`.
+  `Secure` flag only when the issuer URL is `https`. Configure the proxy for TLS 1.3 with hybrid post-quantum key agreement (`X25519MLKEM768`) where supported;
+  see [docs/post-quantum-tls.md](docs/post-quantum-tls.md).
 - Use `--trust-proxy` only when a proxy you control sets `X-Forwarded-For`; otherwise anyone can pick their own IP
   and dodge the per-IP throttle. Without it, behind a proxy, **every client shares the proxy's IP, so one source of failed
   logins or bad client secrets can exhaust the shared budget (40 per 15 minutes) and lock everyone out of login and `/token`.**
   Behind a proxy, set `--trust-proxy` and make sure the proxy overwrites `X-Forwarded-For`.
 - Back up the SQLite file with `sqlite3 rampart.db ".backup out.db"` (it holds users, hashes, signing keys and the audit log). Store the master key separately.
-- **Rebuild to patch the vendored TLS/OpenSSL stack.** Rampart compiles OpenSSL into the binary because `webauthn-rs`
-  and upstream-provider HTTPS use it. That keeps deployments self-contained, but it also means operating-system OpenSSL
+- Keep the cryptographic inventory and dependency-audit routine current; see [docs/crypto-inventory.md](docs/crypto-inventory.md).
+  The repository has a `cargo audit` workflow for pushes, pull requests and daily scheduled checks.
+- **Rebuild to patch the vendored TLS/OpenSSL stack on Unix.** Rampart uses the operating system's native TLS
+  backend on Windows and macOS. On Linux and other Unixes, upstream-provider HTTPS uses `native-tls` with OpenSSL
+  vendored into the binary. That keeps those deployments self-contained, but it also means operating-system OpenSSL
   updates do not patch a running Rampart binary. Before a release, check the locked `openssl-src` version
-  (`cargo tree -i openssl-src`), compare it with current OpenSSL security advisories, and update/rebuild/redeploy promptly
+  (`cargo tree --target all -i openssl-src`), compare it with current OpenSSL security advisories, and update/rebuild/redeploy promptly
   (for example `cargo update -p openssl-src` where the `openssl-sys` chain allows it). Rampart does not terminate TLS or
-  expose QUIC/DTLS itself; its main OpenSSL exposure is outbound social-login HTTPS and certificate/key parsing. If your
-  patch process requires distribution-managed OpenSSL instead, make that a deliberate build change and test WebAuthn and
-  social login against the resulting binary.
+  expose QUIC/DTLS itself; its main OpenSSL exposure is outbound social-login HTTPS and certificate verification.
+  WebAuthn cryptography uses `webauthn-rs` 0.6's RustCrypto backend rather than OpenSSL. If your patch process requires
+  distribution-managed OpenSSL instead, make that a deliberate build change and test social login against the resulting binary.
+
 - Single instance only for now: login throttling, passkey challenges and console sessions live in memory.
   A restart signs admin users out and resets throttles; SSO sessions and tokens survive (they are in the database).
 - Behind a proxy, WebAuthn requires the browser-visible origin to equal `--issuer-base`.
@@ -386,7 +397,9 @@ conformance suite, behaviour under load, and anything on non-Linux platforms.
 - `apply` never deletes; there is no realm or client deletion. User deletion exists (console and API).
 - Tokens carry no roles, groups or custom claims.
 - No email of any kind (no verification, no password reset), no self-service password change.
-- Signing is ES256 only; some older clients expect RS256.
+- Signing is ES256 only; some older clients expect RS256. The key and client-policy model is algorithm-aware, but ML-DSA
+  is intentionally blocked until a maintained Rust JOSE library ships stable RFC 9964 support (see
+  [docs/post-quantum-migration.md](docs/post-quantum-migration.md)).
 - Refresh-token reuse is always treated as theft; a client that races two refreshes will lose its session.
 - Access tokens already issued stay valid until they expire (userinfo and introspection do check that the user still exists and is enabled).
 - Schema migrations are ad hoc `ALTER TABLE`s, not a migration framework.

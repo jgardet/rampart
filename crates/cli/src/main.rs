@@ -50,6 +50,24 @@ enum Cmd {
         db: String,
         #[arg(long)]
         realm: Option<String>,
+        /// Signing algorithm to rotate (currently only ES256 exists; the flag keeps key operations algorithm-aware)
+        #[arg(long, default_value = "ES256")]
+        algorithm: String,
+        #[arg(long, env = "RAMPART_MASTER_KEY", hide_env_values = true)]
+        master_key: Option<String>,
+    },
+    /// Immediately remove a compromised signing key from the database/JWKS. If it is active, a replacement is rotated in first.
+    /// Tokens already signed by the removed key stop verifying at once; use only for compromise response.
+    RevokeKey {
+        #[arg(long, env = "RAMPART_DB", default_value = "rampart.db")]
+        db: String,
+        #[arg(long)]
+        realm: String,
+        #[arg(long)]
+        key_id: i64,
+        /// Confirms immediate invalidation of tokens signed by this key
+        #[arg(long)]
+        yes: bool,
         #[arg(long, env = "RAMPART_MASTER_KEY", hide_env_values = true)]
         master_key: Option<String>,
     },
@@ -147,7 +165,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             eprintln!("Keep it in a secret manager and pass it as RAMPART_MASTER_KEY. If it is lost, encrypted signing keys cannot be read and the realms need new keys (all issued tokens stop verifying).");
             Ok(())
         }
-        Cmd::RotateKeys { db, realm, master_key } => {
+        Cmd::RotateKeys { db, realm, algorithm, master_key } => {
             let store = SqliteStore::open(&db)?;
             let master = parse_master(master_key)?;
             keyring::check_all(&store, master.as_ref())?;
@@ -161,13 +179,28 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 None => store.list_realms()?.into_iter().map(|r| r.name).collect(),
             };
             for r in &realms {
-                keyring::rotate(&store, master.as_ref(), r, crypto::now())?;
-                audit::log(&store, Some(r), "cli", "key.rotate", "manual");
-                println!("rotated the signing key of realm {r}");
+                keyring::rotate_alg(&store, master.as_ref(), r, &algorithm, crypto::now())?;
+                audit::log(&store, Some(r), "cli", "key.rotate", &format!("manual; alg={algorithm}"));
+                println!("rotated the {algorithm} signing key of realm {r}");
             }
             if realms.is_empty() {
                 println!("no realms");
             }
+            Ok(())
+        }
+        Cmd::RevokeKey { db, realm, key_id, yes, master_key } => {
+            if !yes {
+                return Err("refusing to revoke a signing key without --yes; tokens signed by it will stop verifying immediately".into());
+            }
+            let store = SqliteStore::open(&db)?;
+            let master = parse_master(master_key)?;
+            keyring::check_all(&store, master.as_ref())?;
+            if store.get_realm(&realm)?.is_none() {
+                return Err(format!("realm '{realm}' does not exist").into());
+            }
+            keyring::revoke_key(&store, master.as_ref(), &realm, key_id, crypto::now())?;
+            audit::log(&store, Some(&realm), "cli", "key.revoke", &format!("key_id={key_id}"));
+            println!("revoked signing key #{key_id} of realm {realm}; it is no longer published");
             Ok(())
         }
         Cmd::ImportKeycloak { files, realm_name, out } => {

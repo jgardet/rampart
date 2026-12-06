@@ -119,7 +119,13 @@ pub fn from_keycloak(docs: &[Value], realm_override: Option<&str>) -> Result<Imp
                 }
             }
         };
-        clients.push(ClientSpec { client_id: id.to_string(), secret, public, redirect_uris: uris });
+        clients.push(ClientSpec {
+            client_id: id.to_string(),
+            secret,
+            public,
+            redirect_uris: uris,
+            id_token_signed_response_alg: None,
+        });
     }
     if builtin > 0 {
         w.push(format!("skipped {builtin} Keycloak built-in client(s) (account, admin-cli, ...)"));

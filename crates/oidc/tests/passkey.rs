@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tower::ServiceExt;
 use webauthn_authenticator_rs::{softtoken::SoftToken, WebauthnAuthenticator};
-use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse, Url};
+use webauthn_rs::prelude::{COSEAlgorithm, CreationChallengeResponse, Passkey, RequestChallengeResponse, Url};
 
 const SPEC: &str = r#"
 realm: demo
@@ -116,7 +116,7 @@ fn params() -> Value {
     })
 }
 
-async fn register(app: &Router, cookie: &str, wa: &mut WebauthnAuthenticator<SoftToken>, name: &str) -> Value {
+async fn register(app: &Router, cookie: &str, wa: &mut SoftToken, name: &str) -> Value {
     let (s, _, b) = send(app, post_json(&format!("{R}/account/passkeys/register/start"), &json!({}), Some(cookie), None)).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let start: Value = serde_json::from_str(&b).unwrap();
@@ -135,6 +135,15 @@ async fn register(app: &Router, cookie: &str, wa: &mut WebauthnAuthenticator<Sof
 async fn login_start(app: &Router, user: &str) -> (StatusCode, Value) {
     let (s, _, b) = send(app, post_json(&format!("{BASE}/passkey/start"), &json!({"username": user}), None, Some(ORIGIN))).await;
     (s, serde_json::from_str(&b).unwrap_or(Value::Null))
+}
+
+
+#[test]
+fn passkeys_serialised_by_webauthn_rs_05_remain_readable() {
+    let pk: Passkey = serde_json::from_str(include_str!("fixtures/passkey-v0.5.json"))
+        .expect("stored v0.5 passkeys must remain readable after the v0.6 upgrade");
+    assert_eq!(pk.cred_id().len(), 64);
+    assert_eq!(pk.cred_algorithm(), &COSEAlgorithm::ES256);
 }
 
 #[tokio::test]
@@ -166,8 +175,7 @@ async fn passkey_register_login_and_attacks() {
     let (s, _, _) = send(&app, post_json(&format!("{R}/account/passkeys/register/start"), &json!({}), Some(&cookie), Some("http://evil.example"))).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
 
-    let (token, _) = SoftToken::new(true).unwrap();
-    let mut wa = WebauthnAuthenticator::new(token);
+    let (mut wa, _) = SoftToken::new(true).unwrap();
     let cred = register(&app, &cookie, &mut wa, "Test key").await;
     let (_, _, b) = send(&app, get(&format!("{R}/account"), Some(&cookie))).await;
     assert!(b.contains("Test key"), "registered passkey must be listed");
@@ -256,8 +264,7 @@ async fn one_user_cannot_delete_anothers_passkey() {
     let app = app();
     let alice = account_cookie(&app, "alice", "correct horse").await;
     let bob = account_cookie(&app, "bob", "bobs password").await;
-    let (token, _) = SoftToken::new(true).unwrap();
-    let mut wa = WebauthnAuthenticator::new(token);
+    let (mut wa, _) = SoftToken::new(true).unwrap();
     let cred = register(&app, &alice, &mut wa, "Alice key").await;
     let (s, _, _) = send(&app, post_json(&format!("{R}/account/passkeys/delete"), &json!({"id": cred["id"]}), Some(&bob), None)).await;
     assert_eq!(s, StatusCode::NOT_FOUND);

@@ -18,14 +18,17 @@ base64.workspace = true
 rand.workspace = true
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
-webauthn-rs = "0.5"
-# webauthn-rs links OpenSSL; vendoring keeps the rampart binary self-contained (no libssl at runtime)
-openssl = { version = "0.10", features = ["vendored"] }
+webauthn-rs = "0.6.2"
 sha2.workspace = true
 p256 = { version = "0.14", features = ["ecdsa", "pem"] }
 
 [dev-dependencies]
 rampart-store.workspace = true
-webauthn-authenticator-rs = { version = "0.5", features = ["softtoken"] }
+webauthn-authenticator-rs = { version = "0.6.2", features = ["softtoken"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+
+# native-tls uses OpenSSL on Linux/other Unixes. Vendoring there keeps the rampart binary
+# self-contained (no libssl at runtime); Windows and macOS use their native TLS backends instead.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+openssl = { version = "0.10", features = ["vendored"] }
