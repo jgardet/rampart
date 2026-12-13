@@ -130,6 +130,8 @@ clients:
     secret: s3cr3t               # confidential client; omit to keep the stored secret
     redirect_uris: []            # may be empty if it only uses client_credentials
     roles: []                    # service-account roles for its client_credentials tokens
+    # audience: wikid            # resource server this client's access tokens are meant for
+                               # (default: the client id itself; id tokens always keep the client id)
 users:
   - username: alice
     email: alice@example.com

@@ -94,6 +94,10 @@ pub struct ClientSpec {
     /// Each must be declared in the realm's `roles`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roles: Vec<String>,
+    /// Audience of the access tokens this client gets: the resource server they are meant for
+    /// (e.g. `wikid`). Omit: tokens are audience-less, meaning the client id itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -397,7 +401,7 @@ pub fn export(store: &dyn Store, realm: &str) -> Result<Option<RealmSpec>, Store
             .into_iter()
             .map(|c| {
                 let roles = store.client_roles(realm, &c.client_id).unwrap_or_default();
-                ClientSpec { client_id: c.client_id, secret: None, public: c.public, redirect_uris: c.redirect_uris, web_origins: c.web_origins, roles }
+                ClientSpec { client_id: c.client_id, secret: None, public: c.public, redirect_uris: c.redirect_uris, web_origins: c.web_origins, roles, audience: c.audience }
             })
             .collect(),
         users: store
@@ -527,6 +531,7 @@ pub fn apply_with(store: &dyn Store, spec: &RealmSpec, dry_run: bool, master: Op
             redirect_uris: c.redirect_uris.clone(),
             public: c.public,
             web_origins: c.web_origins.clone(),
+            audience: c.audience.clone(),
         };
         let existing_roles = match &existing {
             Some(_) => store.client_roles(&spec.realm, &c.client_id)?,
@@ -543,6 +548,9 @@ pub fn apply_with(store: &dyn Store, spec: &RealmSpec, dry_run: bool, master: Op
                 }
                 if sorted(&e.web_origins) != sorted(&want.web_origins) {
                     f.push("web_origins");
+                }
+                if e.audience != want.audience {
+                    f.push("audience");
                 }
                 if e.public != want.public {
                     f.push("public");

@@ -25,6 +25,7 @@ clients:
   - client_id: backend
     secret: s3cr3t
     roles: [wikid-agent]
+    audience: wikid
 users:
   - username: alice
     email: alice@example.com
@@ -182,6 +183,8 @@ async fn client_credentials_carry_service_account_roles() {
     let c = payload(&tok);
     assert_eq!(c["realm_access"]["roles"], serde_json::json!(["wikid-agent"]), "{c}");
     assert_eq!(c["sub"], "backend");
+    assert_eq!(c["aud"], "wikid", "the client declares the resource server as audience");
+    assert_eq!(c["azp"], "backend", "azp still says which client the token was issued to");
 }
 
 #[tokio::test]

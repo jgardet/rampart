@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS realms(
 CREATE TABLE IF NOT EXISTS clients(
   realm TEXT NOT NULL, client_id TEXT NOT NULL, secret_hash TEXT,
   redirect_uris TEXT NOT NULL, public INTEGER NOT NULL, web_origins TEXT NOT NULL DEFAULT '[]',
+  audience TEXT,
   PRIMARY KEY(realm, client_id));
 CREATE TABLE IF NOT EXISTS users(
   id TEXT PRIMARY KEY, realm TEXT NOT NULL, username TEXT NOT NULL, email TEXT,
@@ -95,6 +96,7 @@ impl SqliteStore {
             ("auth_codes", "sid", "TEXT"),
             ("realms", "require_totp", "INTEGER NOT NULL DEFAULT 0"),
             ("clients", "web_origins", "TEXT NOT NULL DEFAULT '[]'"),
+            ("clients", "audience", "TEXT"),
         ] {
             if has(t, col)? == Some(false) {
                 conn.execute(&format!("ALTER TABLE {t} ADD COLUMN {col} {ddl}"), []).map_err(e)?;
@@ -131,6 +133,7 @@ fn client_row(r: &Row) -> rusqlite::Result<Client> {
         redirect_uris: serde_json::from_str(&uris).unwrap_or_default(),
         public: r.get::<_, i64>(4)? != 0,
         web_origins: serde_json::from_str(&origins).unwrap_or_default(),
+        audience: r.get(6)?,
     })
 }
 
@@ -169,7 +172,7 @@ fn fed_row(r: &Row) -> rusqlite::Result<FederatedIdentity> {
 }
 
 const USER_COLS: &str = "id, realm, username, email, password_hash, enabled";
-const CLIENT_COLS: &str = "realm, client_id, secret_hash, redirect_uris, public, web_origins";
+const CLIENT_COLS: &str = "realm, client_id, secret_hash, redirect_uris, public, web_origins, audience";
 
 impl Store for SqliteStore {
     fn list_realms(&self) -> StoreResult<Vec<Realm>> {
@@ -257,9 +260,9 @@ impl Store for SqliteStore {
         let origins = serde_json::to_string(&c.web_origins).map_err(|x| StoreError(x.to_string()))?;
         self.c()
             .execute(
-                "INSERT INTO clients(realm,client_id,secret_hash,redirect_uris,public,web_origins) VALUES(?1,?2,?3,?4,?5,?6)
-                 ON CONFLICT(realm,client_id) DO UPDATE SET secret_hash=?3, redirect_uris=?4, public=?5, web_origins=?6",
-                params![c.realm, c.client_id, c.secret_hash, uris, c.public as i64, origins],
+                "INSERT INTO clients(realm,client_id,secret_hash,redirect_uris,public,web_origins,audience) VALUES(?1,?2,?3,?4,?5,?6,?7)
+                 ON CONFLICT(realm,client_id) DO UPDATE SET secret_hash=?3, redirect_uris=?4, public=?5, web_origins=?6, audience=?7",
+                params![c.realm, c.client_id, c.secret_hash, uris, c.public as i64, origins, c.audience],
             )
             .map(|_| ())
             .map_err(e)

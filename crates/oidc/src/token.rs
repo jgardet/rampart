@@ -207,7 +207,7 @@ fn issue(
     let at = AccessClaims {
         iss: iss.clone(),
         sub: sub.clone(),
-        aud: client.client_id.clone(),
+        aud: client.audience.clone().unwrap_or_else(|| client.client_id.clone()),
         azp: client.client_id.clone(),
         exp: now + ttl.unwrap_or(rl.access_token_ttl_secs),
         iat: now,

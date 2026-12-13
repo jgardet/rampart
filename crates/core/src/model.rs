@@ -20,6 +20,9 @@ pub struct Client {
     /// Browser origins (scheme + host [+ port], no path) allowed to call the token endpoint
     /// cross-origin. CORS is off for the client when empty.
     pub web_origins: Vec<String>,
+    /// Audience of access tokens issued to this client (the resource server they are meant for).
+    /// `None`: the client id itself. ID tokens always keep the client id as audience.
+    pub audience: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
