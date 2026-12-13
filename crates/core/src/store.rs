@@ -99,6 +99,20 @@ pub trait Store: Send + Sync {
     fn consume_totp_recovery(&self, realm: &str, user_id: &str, code_hash: &str) -> StoreResult<bool>;
     fn set_totp_secret(&self, realm: &str, user_id: &str, secret: &str) -> StoreResult<()>;
 
+    /// Creates the role when missing; roles are never deleted through the store trait.
+    fn upsert_role(&self, realm: &str, name: &str) -> StoreResult<()>;
+    fn list_roles(&self, realm: &str) -> StoreResult<Vec<String>>;
+    fn upsert_group(&self, realm: &str, name: &str) -> StoreResult<()>;
+    fn list_groups(&self, realm: &str) -> StoreResult<Vec<String>>;
+    /// Replaces the user's role assignments atomically.
+    fn set_user_roles(&self, realm: &str, user_id: &str, roles: &[String]) -> StoreResult<()>;
+    fn user_roles(&self, realm: &str, user_id: &str) -> StoreResult<Vec<String>>;
+    fn set_user_groups(&self, realm: &str, user_id: &str, groups: &[String]) -> StoreResult<()>;
+    fn user_groups(&self, realm: &str, user_id: &str) -> StoreResult<Vec<String>>;
+    /// Replaces the client's role assignments (service-account roles for client_credentials).
+    fn set_client_roles(&self, realm: &str, client_id: &str, roles: &[String]) -> StoreResult<()>;
+    fn client_roles(&self, realm: &str, client_id: &str) -> StoreResult<Vec<String>>;
+
     fn save_session(&self, s: &Session) -> StoreResult<()>;
     fn get_session(&self, token_hash: &str) -> StoreResult<Option<Session>>;
     fn delete_session(&self, token_hash: &str) -> StoreResult<()>;

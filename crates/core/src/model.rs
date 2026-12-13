@@ -17,6 +17,9 @@ pub struct Client {
     pub secret_hash: Option<String>,
     pub redirect_uris: Vec<String>,
     pub public: bool,
+    /// Browser origins (scheme + host [+ port], no path) allowed to call the token endpoint
+    /// cross-origin. CORS is off for the client when empty.
+    pub web_origins: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS realms(
   require_totp INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS clients(
   realm TEXT NOT NULL, client_id TEXT NOT NULL, secret_hash TEXT,
-  redirect_uris TEXT NOT NULL, public INTEGER NOT NULL,
+  redirect_uris TEXT NOT NULL, public INTEGER NOT NULL, web_origins TEXT NOT NULL DEFAULT '[]',
   PRIMARY KEY(realm, client_id));
 CREATE TABLE IF NOT EXISTS users(
   id TEXT PRIMARY KEY, realm TEXT NOT NULL, username TEXT NOT NULL, email TEXT,
@@ -63,6 +63,16 @@ CREATE TABLE IF NOT EXISTS federated_identities(
   realm TEXT NOT NULL, alias TEXT NOT NULL, subject TEXT NOT NULL, user_id TEXT NOT NULL,
   email TEXT, created_at INTEGER NOT NULL, last_login INTEGER, PRIMARY KEY(realm, alias, subject));
 CREATE INDEX IF NOT EXISTS federated_user ON federated_identities(realm, user_id);
+CREATE TABLE IF NOT EXISTS realm_roles(
+  realm TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(realm, name));
+CREATE TABLE IF NOT EXISTS realm_groups(
+  realm TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(realm, name));
+CREATE TABLE IF NOT EXISTS user_roles(
+  realm TEXT NOT NULL, user_id TEXT NOT NULL, role TEXT NOT NULL, PRIMARY KEY(realm, user_id, role));
+CREATE TABLE IF NOT EXISTS user_groups(
+  realm TEXT NOT NULL, user_id TEXT NOT NULL, group_name TEXT NOT NULL, PRIMARY KEY(realm, user_id, group_name));
+CREATE TABLE IF NOT EXISTS client_roles(
+  realm TEXT NOT NULL, client_id TEXT NOT NULL, role TEXT NOT NULL, PRIMARY KEY(realm, client_id, role));
 CREATE TABLE IF NOT EXISTS realm_keys(
   id INTEGER PRIMARY KEY AUTOINCREMENT, realm TEXT NOT NULL, pem TEXT NOT NULL,
   created_at INTEGER NOT NULL, retired_at INTEGER);
@@ -84,6 +94,7 @@ impl SqliteStore {
             ("refresh_tokens", "sid", "TEXT"),
             ("auth_codes", "sid", "TEXT"),
             ("realms", "require_totp", "INTEGER NOT NULL DEFAULT 0"),
+            ("clients", "web_origins", "TEXT NOT NULL DEFAULT '[]'"),
         ] {
             if has(t, col)? == Some(false) {
                 conn.execute(&format!("ALTER TABLE {t} ADD COLUMN {col} {ddl}"), []).map_err(e)?;
@@ -112,12 +123,14 @@ impl SqliteStore {
 
 fn client_row(r: &Row) -> rusqlite::Result<Client> {
     let uris: String = r.get(3)?;
+    let origins: String = r.get(5)?;
     Ok(Client {
         realm: r.get(0)?,
         client_id: r.get(1)?,
         secret_hash: r.get(2)?,
         redirect_uris: serde_json::from_str(&uris).unwrap_or_default(),
         public: r.get::<_, i64>(4)? != 0,
+        web_origins: serde_json::from_str(&origins).unwrap_or_default(),
     })
 }
 
@@ -156,7 +169,7 @@ fn fed_row(r: &Row) -> rusqlite::Result<FederatedIdentity> {
 }
 
 const USER_COLS: &str = "id, realm, username, email, password_hash, enabled";
-const CLIENT_COLS: &str = "realm, client_id, secret_hash, redirect_uris, public";
+const CLIENT_COLS: &str = "realm, client_id, secret_hash, redirect_uris, public, web_origins";
 
 impl Store for SqliteStore {
     fn list_realms(&self) -> StoreResult<Vec<Realm>> {
@@ -241,11 +254,12 @@ impl Store for SqliteStore {
 
     fn upsert_client(&self, c: &Client) -> StoreResult<()> {
         let uris = serde_json::to_string(&c.redirect_uris).map_err(|x| StoreError(x.to_string()))?;
+        let origins = serde_json::to_string(&c.web_origins).map_err(|x| StoreError(x.to_string()))?;
         self.c()
             .execute(
-                "INSERT INTO clients(realm,client_id,secret_hash,redirect_uris,public) VALUES(?1,?2,?3,?4,?5)
-                 ON CONFLICT(realm,client_id) DO UPDATE SET secret_hash=?3, redirect_uris=?4, public=?5",
-                params![c.realm, c.client_id, c.secret_hash, uris, c.public as i64],
+                "INSERT INTO clients(realm,client_id,secret_hash,redirect_uris,public,web_origins) VALUES(?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(realm,client_id) DO UPDATE SET secret_hash=?3, redirect_uris=?4, public=?5, web_origins=?6",
+                params![c.realm, c.client_id, c.secret_hash, uris, c.public as i64, origins],
             )
             .map(|_| ())
             .map_err(e)
@@ -297,7 +311,7 @@ impl Store for SqliteStore {
     fn delete_user(&self, realm: &str, user_id: &str) -> StoreResult<bool> {
         let mut c = self.c();
         let tx = c.transaction().map_err(e)?;
-        for table in ["sessions", "refresh_tokens", "passkeys", "auth_codes", "federated_identities", "user_totp", "totp_recovery"] {
+        for table in ["sessions", "refresh_tokens", "passkeys", "auth_codes", "federated_identities", "user_totp", "totp_recovery", "user_roles", "user_groups"] {
             tx.execute(&format!("DELETE FROM {table} WHERE realm=?1 AND user_id=?2"), params![realm, user_id]).map_err(e)?;
         }
         let n = tx.execute("DELETE FROM users WHERE realm=?1 AND id=?2", params![realm, user_id]).map_err(e)?;
@@ -680,6 +694,79 @@ impl Store for SqliteStore {
 
     fn set_totp_secret(&self, realm: &str, user_id: &str, secret: &str) -> StoreResult<()> {
         self.c().execute("UPDATE user_totp SET secret=?3 WHERE realm=?1 AND user_id=?2", params![realm, user_id, secret]).map(|_| ()).map_err(e)
+    }
+
+    fn upsert_role(&self, realm: &str, name: &str) -> StoreResult<()> {
+        self.c().execute("INSERT OR IGNORE INTO realm_roles(realm,name) VALUES(?1,?2)", params![realm, name]).map(|_| ()).map_err(e)
+    }
+
+    fn list_roles(&self, realm: &str) -> StoreResult<Vec<String>> {
+        let c = self.c();
+        let mut st = c.prepare("SELECT name FROM realm_roles WHERE realm=?1 ORDER BY name").map_err(e)?;
+        let rows = st.query_map([realm], |r| r.get(0)).map_err(e)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(e)
+    }
+
+    fn upsert_group(&self, realm: &str, name: &str) -> StoreResult<()> {
+        self.c().execute("INSERT OR IGNORE INTO realm_groups(realm,name) VALUES(?1,?2)", params![realm, name]).map(|_| ()).map_err(e)
+    }
+
+    fn list_groups(&self, realm: &str) -> StoreResult<Vec<String>> {
+        let c = self.c();
+        let mut st = c.prepare("SELECT name FROM realm_groups WHERE realm=?1 ORDER BY name").map_err(e)?;
+        let rows = st.query_map([realm], |r| r.get(0)).map_err(e)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(e)
+    }
+
+    fn set_user_roles(&self, realm: &str, user_id: &str, roles: &[String]) -> StoreResult<()> {
+        let mut c = self.c();
+        let tx = c.transaction().map_err(e)?;
+        tx.execute("DELETE FROM user_roles WHERE realm=?1 AND user_id=?2", params![realm, user_id]).map_err(e)?;
+        for r in roles {
+            tx.execute("INSERT OR IGNORE INTO user_roles(realm,user_id,role) VALUES(?1,?2,?3)", params![realm, user_id, r]).map_err(e)?;
+        }
+        tx.commit().map_err(e)
+    }
+
+    fn user_roles(&self, realm: &str, user_id: &str) -> StoreResult<Vec<String>> {
+        let c = self.c();
+        let mut st = c.prepare("SELECT role FROM user_roles WHERE realm=?1 AND user_id=?2 ORDER BY role").map_err(e)?;
+        let rows = st.query_map(params![realm, user_id], |r| r.get(0)).map_err(e)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(e)
+    }
+
+    fn set_user_groups(&self, realm: &str, user_id: &str, groups: &[String]) -> StoreResult<()> {
+        let mut c = self.c();
+        let tx = c.transaction().map_err(e)?;
+        tx.execute("DELETE FROM user_groups WHERE realm=?1 AND user_id=?2", params![realm, user_id]).map_err(e)?;
+        for g in groups {
+            tx.execute("INSERT OR IGNORE INTO user_groups(realm,user_id,group_name) VALUES(?1,?2,?3)", params![realm, user_id, g]).map_err(e)?;
+        }
+        tx.commit().map_err(e)
+    }
+
+    fn user_groups(&self, realm: &str, user_id: &str) -> StoreResult<Vec<String>> {
+        let c = self.c();
+        let mut st = c.prepare("SELECT group_name FROM user_groups WHERE realm=?1 AND user_id=?2 ORDER BY group_name").map_err(e)?;
+        let rows = st.query_map(params![realm, user_id], |r| r.get(0)).map_err(e)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(e)
+    }
+
+    fn set_client_roles(&self, realm: &str, client_id: &str, roles: &[String]) -> StoreResult<()> {
+        let mut c = self.c();
+        let tx = c.transaction().map_err(e)?;
+        tx.execute("DELETE FROM client_roles WHERE realm=?1 AND client_id=?2", params![realm, client_id]).map_err(e)?;
+        for r in roles {
+            tx.execute("INSERT OR IGNORE INTO client_roles(realm,client_id,role) VALUES(?1,?2,?3)", params![realm, client_id, r]).map_err(e)?;
+        }
+        tx.commit().map_err(e)
+    }
+
+    fn client_roles(&self, realm: &str, client_id: &str) -> StoreResult<Vec<String>> {
+        let c = self.c();
+        let mut st = c.prepare("SELECT role FROM client_roles WHERE realm=?1 AND client_id=?2 ORDER BY role").map_err(e)?;
+        let rows = st.query_map(params![realm, client_id], |r| r.get(0)).map_err(e)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(e)
     }
 
     fn save_session(&self, x: &Session) -> StoreResult<()> {

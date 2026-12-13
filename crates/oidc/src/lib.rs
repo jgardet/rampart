@@ -114,7 +114,7 @@ pub fn router(state: Shared) -> Router {
         .route("/realms/:realm/.well-known/openid-configuration", get(discovery))
         .route(&format!("{p}/certs"), get(certs))
         .route(&format!("{p}/auth"), get(authorize::show).post(authorize::submit))
-        .route(&format!("{p}/token"), post(token::token))
+        .route(&format!("{p}/token"), post(token::token).options(token::token_options))
         .route(&format!("{p}/userinfo"), get(token::userinfo).post(token::userinfo))
         .route(&format!("{p}/token/introspect"), post(token::introspect))
         .route(&format!("{p}/revoke"), post(token::revoke))
@@ -168,13 +168,13 @@ async fn discovery(State(st): State<Shared>, Path(realm): Path<String>) -> Respo
         "end_session_endpoint": format!("{p}/logout"),
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
-        "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
+        "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials", "urn:ietf:params:oauth:grant-type:token-exchange"],
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["ES256"],
         "scopes_supported": ["openid", "profile", "email", "offline_access"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
         "code_challenge_methods_supported": ["S256"],
-        "claims_supported": ["sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "preferred_username", "email"],
+        "claims_supported": ["sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "preferred_username", "email", "groups", "realm_access", "act"],
         "authorization_response_iss_parameter_supported": true
     }))
     .into_response()

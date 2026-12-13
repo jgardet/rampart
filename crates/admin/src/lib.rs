@@ -203,7 +203,11 @@ async fn list_clients(State(st): State<Shared>, Path(realm): Path<String>, h: He
     match read(&st, &h, |s| s.list_clients(&realm)) {
         Err(r) => r,
         Ok(v) => Json(
-            v.into_iter().map(|c| json!({"client_id": c.client_id, "public": c.public, "redirect_uris": c.redirect_uris})).collect::<Vec<Value>>(),
+            v.into_iter()
+                .map(|c| {
+                    json!({"client_id": c.client_id, "public": c.public, "redirect_uris": c.redirect_uris, "web_origins": c.web_origins, "roles": st.store.client_roles(&realm, &c.client_id).unwrap_or_default()})
+                })
+                .collect::<Vec<Value>>(),
         )
         .into_response(),
     }
@@ -220,7 +224,9 @@ async fn list_users(State(st): State<Shared>, Path(realm): Path<String>, h: Head
                         "id": u.id, "username": u.username, "email": u.email, "enabled": u.enabled,
                         "has_password": u.password_hash.is_some(),
                         "totp_enabled": totp.is_some(),
-                        "totp_recovery_count": totp.map(|t| t.recovery_count).unwrap_or(0)
+                        "totp_recovery_count": totp.map(|t| t.recovery_count).unwrap_or(0),
+                        "roles": st.store.user_roles(&realm, &u.id).unwrap_or_default(),
+                        "groups": st.store.user_groups(&realm, &u.id).unwrap_or_default()
                     })
                 })
                 .collect::<Vec<Value>>(),

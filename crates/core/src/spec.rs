@@ -36,6 +36,12 @@ pub struct RealmSpec {
     /// Passkeys and federated sign-ins are already strong authentication and are exempt.
     #[serde(default, skip_serializing_if = "is_false")]
     pub require_totp: bool,
+    /// Realm role names (Keycloak-compatible `realm_access.roles` in tokens).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+    /// Group names; members carry them in the `groups` claim.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clients: Vec<ClientSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -79,6 +85,15 @@ pub struct ClientSpec {
     pub public: bool,
     #[serde(default)]
     pub redirect_uris: Vec<String>,
+    /// Browser origins (e.g. `https://wiki.example`, no path) allowed to call the token endpoint
+    /// cross-origin. Empty: no CORS. Not copied to the response verbatim: the request's `Origin`
+    /// must match one of these exactly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub web_origins: Vec<String>,
+    /// Realm roles of the service account behind `client_credentials` (agent/machine clients).
+    /// Each must be declared in the realm's `roles`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -96,6 +111,12 @@ pub struct UserSpec {
     pub password_hash: Option<String>,
     #[serde(default = "d_true", skip_serializing_if = "is_true")]
     pub enabled: bool,
+    /// Realm roles; each must be declared in the realm's `roles`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+    /// Groups; each must be declared in the realm's `groups`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -161,6 +182,24 @@ pub(crate) fn redirect_uri_problem(u: &str) -> Option<String> {
     }
 }
 
+pub(crate) fn web_origin_problem(o: &str) -> Option<String> {
+    let parsed = match url::Url::parse(o) {
+        Ok(p) => p,
+        Err(e) => return Some(format!("web origin '{o}' is not a valid URL ({e})")),
+    };
+    if parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some() || parsed.username() != "" || parsed.password().is_some() {
+        return Some(format!("web origin '{o}': scheme + host + port only, no path, query or credentials"));
+    }
+    match parsed.scheme() {
+        "https" => None,
+        "http" => match parsed.host_str() {
+            Some("localhost") | Some("127.0.0.1") | Some("[::1]") => None,
+            _ => Some(format!("web origin '{o}': plain http is only allowed for localhost")),
+        },
+        other => Some(format!("web origin '{o}': scheme '{other}' is not allowed")),
+    }
+}
+
 impl RealmSpec {
     /// An empty realm with default token lifetimes.
     pub fn new(realm: &str, display_name: Option<String>) -> Self {
@@ -170,6 +209,8 @@ impl RealmSpec {
             access_token_ttl_secs: d_access(),
             refresh_token_ttl_secs: d_refresh(),
             require_totp: false,
+            roles: vec![],
+            groups: vec![],
             clients: vec![],
             users: vec![],
             identity_providers: vec![],
@@ -202,6 +243,23 @@ impl RealmSpec {
         if self.refresh_token_ttl_secs < self.access_token_ttl_secs {
             p.push("refresh_token_ttl_secs must be >= access_token_ttl_secs".into());
         }
+        let ok_label = |s: &str| !s.is_empty() && s.len() <= 128 && !s.chars().any(|c| c.is_control() || c.is_whitespace());
+        for r in &self.roles {
+            if !ok_label(r) {
+                p.push(format!("role '{r}': use 1-128 chars without whitespace or control characters"));
+            }
+        }
+        if self.roles.iter().collect::<std::collections::HashSet<_>>().len() != self.roles.len() {
+            p.push("a role is defined twice".into());
+        }
+        for g in &self.groups {
+            if g.is_empty() || g.len() > 128 || g.chars().any(|c| c.is_control()) {
+                p.push(format!("group '{g}': use 1-128 chars without control characters"));
+            }
+        }
+        if self.groups.iter().collect::<std::collections::HashSet<_>>().len() != self.groups.len() {
+            p.push("a group is defined twice".into());
+        }
         let mut seen = std::collections::HashSet::new();
         for c in &self.clients {
             if c.client_id.trim().is_empty() {
@@ -222,6 +280,16 @@ impl RealmSpec {
                     p.push(format!("client '{}': {msg}", c.client_id));
                 }
             }
+            for o in &c.web_origins {
+                if let Some(msg) = web_origin_problem(o) {
+                    p.push(format!("client '{}': {msg}", c.client_id));
+                }
+            }
+            for r in &c.roles {
+                if !self.roles.contains(r) {
+                    p.push(format!("client '{}': role '{r}' is not declared in the realm's roles", c.client_id));
+                }
+            }
         }
         let mut seen = std::collections::HashSet::new();
         for u in &self.users {
@@ -238,6 +306,16 @@ impl RealmSpec {
             }
             if u.password.is_some() && u.password_hash.is_some() {
                 p.push(format!("user '{}': set either password or password_hash, not both", u.username));
+            }
+            for r in &u.roles {
+                if !self.roles.contains(r) {
+                    p.push(format!("user '{}': role '{r}' is not declared in the realm's roles", u.username));
+                }
+            }
+            for g in &u.groups {
+                if !self.groups.contains(g) {
+                    p.push(format!("user '{}': group '{g}' is not declared in the realm's groups", u.username));
+                }
             }
         }
         let mut seen = std::collections::HashSet::new();
@@ -312,15 +390,24 @@ pub fn export(store: &dyn Store, realm: &str) -> Result<Option<RealmSpec>, Store
         access_token_ttl_secs: r.access_token_ttl_secs,
         refresh_token_ttl_secs: r.refresh_token_ttl_secs,
         require_totp: r.require_totp,
+        roles: store.list_roles(realm)?,
+        groups: store.list_groups(realm)?,
         clients: store
             .list_clients(realm)?
             .into_iter()
-            .map(|c| ClientSpec { client_id: c.client_id, secret: None, public: c.public, redirect_uris: c.redirect_uris })
+            .map(|c| {
+                let roles = store.client_roles(realm, &c.client_id).unwrap_or_default();
+                ClientSpec { client_id: c.client_id, secret: None, public: c.public, redirect_uris: c.redirect_uris, web_origins: c.web_origins, roles }
+            })
             .collect(),
         users: store
             .list_users(realm)?
             .into_iter()
-            .map(|u| UserSpec { username: u.username, email: u.email, password: None, password_hash: None, enabled: u.enabled })
+            .map(|u| {
+                let roles = store.user_roles(realm, &u.id).unwrap_or_default();
+                let groups = store.user_groups(realm, &u.id).unwrap_or_default();
+                UserSpec { username: u.username, email: u.email, password: None, password_hash: None, enabled: u.enabled, roles, groups }
+            })
             .collect(),
         identity_providers: store
             .list_idps(realm)?
@@ -392,8 +479,29 @@ pub fn apply_with(store: &dyn Store, spec: &RealmSpec, dry_run: bool, master: Op
     }
     let realm_to_write = out.last().map(|c| c.action != Action::Unchanged).unwrap_or(false);
 
+    // roles and groups (additive: names missing from the spec are left alone)
+    let mut roles_to_write = Vec::new();
+    for r in &spec.roles {
+        let existing = store.list_roles(&spec.realm)?;
+        let res = format!("role {r}");
+        out.push(change(if existing.contains(r) { Action::Unchanged } else { Action::Create }, res, vec![]));
+        if out.last().unwrap().action != Action::Unchanged {
+            roles_to_write.push(r.clone());
+        }
+    }
+    let mut groups_to_write = Vec::new();
+    for g in &spec.groups {
+        let existing = store.list_groups(&spec.realm)?;
+        let res = format!("group {g}");
+        out.push(change(if existing.contains(g) { Action::Unchanged } else { Action::Create }, res, vec![]));
+        if out.last().unwrap().action != Action::Unchanged {
+            groups_to_write.push(g.clone());
+        }
+    }
+
     // clients
     let mut clients_to_write = Vec::new();
+    let mut client_roles_to_write: Vec<(String, Vec<String>)> = Vec::new();
     for c in &spec.clients {
         let existing = store.get_client(&spec.realm, &c.client_id)?;
         let secret_hash = if c.public {
@@ -418,7 +526,13 @@ pub fn apply_with(store: &dyn Store, spec: &RealmSpec, dry_run: bool, master: Op
             secret_hash,
             redirect_uris: c.redirect_uris.clone(),
             public: c.public,
+            web_origins: c.web_origins.clone(),
         };
+        let existing_roles = match &existing {
+            Some(_) => store.client_roles(&spec.realm, &c.client_id)?,
+            None => vec![],
+        };
+        let roles_changed = sorted(&existing_roles) != sorted(&c.roles);
         let res = format!("client {}", c.client_id);
         match &existing {
             None => out.push(change(Action::Create, res, vec![])),
@@ -427,11 +541,17 @@ pub fn apply_with(store: &dyn Store, spec: &RealmSpec, dry_run: bool, master: Op
                 if sorted(&e.redirect_uris) != sorted(&want.redirect_uris) {
                     f.push("redirect_uris");
                 }
+                if sorted(&e.web_origins) != sorted(&want.web_origins) {
+                    f.push("web_origins");
+                }
                 if e.public != want.public {
                     f.push("public");
                 }
                 if e.secret_hash != want.secret_hash {
                     f.push("secret");
+                }
+                if roles_changed {
+                    f.push("roles");
                 }
                 if f.is_empty() {
                     out.push(change(Action::Unchanged, res, f));
@@ -443,10 +563,15 @@ pub fn apply_with(store: &dyn Store, spec: &RealmSpec, dry_run: bool, master: Op
         if out.last().unwrap().action != Action::Unchanged {
             clients_to_write.push(want);
         }
+        if roles_changed {
+            client_roles_to_write.push((c.client_id.clone(), c.roles.clone()));
+        }
     }
 
     // users
     let mut users_to_write = Vec::new();
+    let mut user_roles_to_write: Vec<(String, Vec<String>)> = Vec::new();
+    let mut user_groups_to_write: Vec<(String, Vec<String>)> = Vec::new();
     for u in &spec.users {
         let existing = store.get_user_by_username(&spec.realm, &u.username)?;
         let password_hash = match (&u.password, &u.password_hash, &existing) {
@@ -466,6 +591,12 @@ pub fn apply_with(store: &dyn Store, spec: &RealmSpec, dry_run: bool, master: Op
             password_hash,
             enabled: u.enabled,
         };
+        let (existing_roles, existing_groups) = match &existing {
+            Some(e) => (store.user_roles(&spec.realm, &e.id)?, store.user_groups(&spec.realm, &e.id)?),
+            None => (vec![], vec![]),
+        };
+        let roles_changed = sorted(&existing_roles) != sorted(&u.roles);
+        let groups_changed = sorted(&existing_groups) != sorted(&u.groups);
         let res = format!("user {}", u.username);
         match &existing {
             None => out.push(change(Action::Create, res, vec![])),
@@ -480,6 +611,12 @@ pub fn apply_with(store: &dyn Store, spec: &RealmSpec, dry_run: bool, master: Op
                 if e.password_hash != want.password_hash {
                     f.push("password");
                 }
+                if roles_changed {
+                    f.push("roles");
+                }
+                if groups_changed {
+                    f.push("groups");
+                }
                 if f.is_empty() {
                     out.push(change(Action::Unchanged, res, f));
                 } else {
@@ -488,7 +625,13 @@ pub fn apply_with(store: &dyn Store, spec: &RealmSpec, dry_run: bool, master: Op
             }
         }
         if out.last().unwrap().action != Action::Unchanged {
-            users_to_write.push(want);
+            users_to_write.push(want.clone());
+        }
+        if roles_changed {
+            user_roles_to_write.push((want.id.clone(), u.roles.clone()));
+        }
+        if groups_changed {
+            user_groups_to_write.push((want.id.clone(), u.groups.clone()));
         }
     }
 
@@ -573,11 +716,26 @@ pub fn apply_with(store: &dyn Store, spec: &RealmSpec, dry_run: bool, master: Op
         if realm_to_write {
             store.upsert_realm(&desired)?;
         }
+        for r in &roles_to_write {
+            store.upsert_role(&spec.realm, r)?;
+        }
+        for g in &groups_to_write {
+            store.upsert_group(&spec.realm, g)?;
+        }
         for c in &clients_to_write {
             store.upsert_client(c)?;
         }
+        for (cid, roles) in &client_roles_to_write {
+            store.set_client_roles(&spec.realm, cid, roles)?;
+        }
         for u in &users_to_write {
             store.upsert_user(u)?;
+        }
+        for (uid, roles) in &user_roles_to_write {
+            store.set_user_roles(&spec.realm, uid, roles)?;
+        }
+        for (uid, groups) in &user_groups_to_write {
+            store.set_user_groups(&spec.realm, uid, groups)?;
         }
         for p in &idps_to_write {
             store.upsert_idp(p)?;
@@ -612,5 +770,57 @@ users:
     #[test]
     fn typos_are_rejected() {
         assert!(RealmSpec::from_yaml("realm: demo\nclinets: []\n").is_err());
+    }
+
+    #[test]
+    fn undeclared_roles_and_groups_are_rejected() {
+        let spec = RealmSpec::from_yaml(
+            r#"
+realm: demo
+roles: [editor]
+groups: [staff]
+clients:
+  - client_id: svc
+    secret: x
+    roles: [ghost]
+users:
+  - username: alice
+    roles: [editor, missing]
+    groups: [staff, nowhere]
+"#,
+        )
+        .unwrap();
+        match spec.validate() {
+            Err(SpecError::Invalid(p)) => {
+                assert!(p.iter().any(|m| m.contains("role 'ghost' is not declared")), "{p:?}");
+                assert!(p.iter().any(|m| m.contains("role 'missing' is not declared")), "{p:?}");
+                assert!(p.iter().any(|m| m.contains("group 'nowhere' is not declared")), "{p:?}");
+                assert!(!p.iter().any(|m| m.contains("'staff'")), "{p:?}");
+            }
+            _ => panic!("expected problems"),
+        }
+    }
+
+    #[test]
+    fn bad_web_origins_are_rejected() {
+        let spec = RealmSpec::from_yaml(
+            r#"
+realm: demo
+clients:
+  - client_id: web
+    public: true
+    redirect_uris: ["https://app.example/cb"]
+    web_origins: ["https://app.example/path", "http://insecure.example", "https://ok.example"]
+"#,
+        )
+        .unwrap();
+        match spec.validate() {
+            Err(SpecError::Invalid(p)) => {
+                assert_eq!(p.len(), 2, "{p:?}");
+                assert!(p.iter().any(|m| m.contains("no path")), "{p:?}");
+                assert!(p.iter().any(|m| m.contains("plain http")), "{p:?}");
+            }
+            _ => panic!("expected problems"),
+        }
     }
 }

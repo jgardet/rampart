@@ -23,6 +23,11 @@ pub struct TokenForm {
     client_id: Option<String>,
     client_secret: Option<String>,
     token: Option<String>,
+    subject_token: Option<String>,
+    subject_token_type: Option<String>,
+    actor_token: Option<String>,
+    actor_token_type: Option<String>,
+    requested_token_type: Option<String>,
 }
 
 pub struct OAuthErr {
@@ -89,6 +94,17 @@ struct AccessClaims {
     scope: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preferred_username: Option<String>,
+    /// Keycloak-compatible realm roles: `{ "roles": [...] }`. Present when the subject
+    /// (user, or service account behind client_credentials) has at least one role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    realm_access: Option<Value>,
+    /// Group memberships of the subject user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    groups: Option<Vec<String>>,
+    /// RFC 8693 delegation chain: `{ "sub": "<actor>", "act": ... }`. The token's `sub` is the
+    /// user being acted for; the actor (agent) is in `act.sub`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    act: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -160,6 +176,7 @@ fn has_scope(scope: &str, s: &str) -> bool {
     scope.split_whitespace().any(|x| x == s)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn issue(
     st: &Shared,
     rl: &Realm,
@@ -171,27 +188,42 @@ fn issue(
     with_refresh: bool,
     family: Option<String>,
     sid: Option<String>,
+    act: Option<Value>,
+    ttl: Option<i64>,
 ) -> R<Value> {
     let key = keys::load(st, rl).map_err(ierr)?;
     let iss = st.issuer(&rl.name);
     let now = crypto::now();
     let sub = user.map(|u| u.id.clone()).unwrap_or_else(|| client.client_id.clone());
+    // roles and groups ride in the access token; empty assignments stay out of the claims entirely
+    let roles = match user {
+        Some(u) => st.store.user_roles(&rl.name, &u.id).map_err(ierr)?,
+        None => st.store.client_roles(&rl.name, &client.client_id).map_err(ierr)?,
+    };
+    let groups = match user {
+        Some(u) => st.store.user_groups(&rl.name, &u.id).map_err(ierr)?,
+        None => vec![],
+    };
     let at = AccessClaims {
         iss: iss.clone(),
         sub: sub.clone(),
         aud: client.client_id.clone(),
         azp: client.client_id.clone(),
-        exp: now + rl.access_token_ttl_secs,
+        exp: now + ttl.unwrap_or(rl.access_token_ttl_secs),
         iat: now,
         jti: crypto::random_token(12),
         typ: "access".into(),
         scope: scope.into(),
         preferred_username: user.map(|u| u.username.clone()),
+        realm_access: if roles.is_empty() { None } else { Some(json!({ "roles": roles })) },
+        groups: if groups.is_empty() { None } else { Some(groups) },
+        act,
     };
+    let ttl = ttl.unwrap_or(rl.access_token_ttl_secs);
     let mut resp = json!({
         "access_token": key.sign(&at).map_err(ierr)?,
         "token_type": "Bearer",
-        "expires_in": rl.access_token_ttl_secs,
+        "expires_in": ttl,
         "scope": scope,
     });
     if let Some(u) = user {
@@ -231,11 +263,55 @@ fn issue(
     Ok(resp)
 }
 
+/// The request's `Origin` when some client of this realm explicitly allows it as a web origin.
+/// CORS is off by default; nothing is echoed back or wildcarded.
+fn cors_origin(st: &Shared, realm: &str, headers: &HeaderMap) -> Option<String> {
+    let origin = headers.get(header::ORIGIN)?.to_str().ok()?;
+    let clients = st.store.list_clients(realm).ok()?;
+    if clients.iter().any(|c| c.web_origins.iter().any(|o| o == origin)) {
+        Some(origin.to_string())
+    } else {
+        None
+    }
+}
+
+fn corsify(resp: &mut Response, origin: Option<String>) {
+    if let Some(o) = origin {
+        let h = resp.headers_mut();
+        if let Ok(v) = o.parse() {
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+        }
+        h.insert(header::VARY, "origin".parse().unwrap());
+        // CORP same-origin is set globally; a CORS-enabled endpoint must relax it or browsers
+        // still block the response for cross-origin embeds
+        h.insert("cross-origin-resource-policy", "cross-origin".parse().unwrap());
+    }
+}
+
 pub async fn token(State(st): State<Shared>, Path(realm): Path<String>, headers: HeaderMap, Extension(ip): Extension<ClientIp>, Form(f): Form<TokenForm>) -> Response {
-    match token_inner(&st, &realm, &headers, f, &ip.0).await {
+    let origin = cors_origin(&st, &realm, &headers);
+    let mut resp = match token_inner(&st, &realm, &headers, f, &ip.0).await {
         Ok(v) => json_nostore(StatusCode::OK, v),
         Err(e) => e.into_response(),
+    };
+    corsify(&mut resp, origin);
+    resp
+}
+
+/// CORS preflight for the token endpoint. No client authentication happens here; the allow-list
+/// is the union of the realm's web origins, and the POST itself still authenticates the client.
+pub async fn token_options(State(st): State<Shared>, Path(realm): Path<String>, headers: HeaderMap) -> Response {
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    if cors_origin(&st, &realm, &headers).is_some() {
+        let h = resp.headers_mut();
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, headers.get(header::ORIGIN).unwrap().clone());
+        h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, "POST, OPTIONS".parse().unwrap());
+        h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, "authorization, content-type".parse().unwrap());
+        h.insert(header::ACCESS_CONTROL_MAX_AGE, "7200".parse().unwrap());
+        h.insert(header::VARY, "origin".parse().unwrap());
+        h.insert("cross-origin-resource-policy", "cross-origin".parse().unwrap());
     }
+    resp
 }
 
 async fn token_inner(st: &Shared, realm: &str, h: &HeaderMap, f: TokenForm, ip: &str) -> R<Value> {
@@ -266,7 +342,7 @@ async fn token_inner(st: &Shared, realm: &str, h: &HeaderMap, f: TokenForm, ip: 
                 .map_err(ierr)?
                 .filter(|u| u.enabled)
                 .ok_or_else(|| grant("user no longer available"))?;
-            issue(st, &rl, &client, Some(&user), &ac.scope, ac.nonce.clone(), ac.auth_time, true, None, ac.sid.clone())
+            issue(st, &rl, &client, Some(&user), &ac.scope, ac.nonce.clone(), ac.auth_time, true, None, ac.sid.clone(), None, None)
         }
         Some("refresh_token") => {
             let tok = f.refresh_token.as_deref().ok_or_else(|| OAuthErr::bad("invalid_request", "refresh_token is required"))?;
@@ -302,15 +378,84 @@ async fn token_inner(st: &Shared, realm: &str, h: &HeaderMap, f: TokenForm, ip: 
                     req.to_string()
                 }
             };
-            issue(st, &rl, &client, Some(&user), &scope, None, rt.auth_time, true, Some(rt.family.clone()), rt.sid.clone())
+            issue(st, &rl, &client, Some(&user), &scope, None, rt.auth_time, true, Some(rt.family.clone()), rt.sid.clone(), None, None)
         }
         Some("client_credentials") => {
             if client.public {
                 return Err(OAuthErr::bad("unauthorized_client", "public clients cannot use client_credentials"));
             }
-            issue(st, &rl, &client, None, "", None, 0, false, None, None)
+            issue(st, &rl, &client, None, "", None, 0, false, None, None, None, None)
         }
-        _ => Err(OAuthErr::bad("unsupported_grant_type", "supported: authorization_code, refresh_token, client_credentials")),
+        Some("urn:ietf:params:oauth:grant-type:token-exchange") => {
+            // RFC 8693 delegation: a confidential client trades a user's access token (subject) for a
+            // short-lived token acting as that user, with itself recorded in `act.sub`. Pure
+            // impersonation (no actor anywhere) is not supported on purpose.
+            if client.public {
+                return Err(OAuthErr::bad("unauthorized_client", "token exchange requires a confidential client"));
+            }
+            let valid_type = |t: &Option<String>| matches!(t.as_deref(), None | Some("urn:ietf:params:oauth:token-type:access_token") | Some("urn:ietf:params:oauth:token-type:jwt"));
+            if !valid_type(&f.subject_token_type) || !valid_type(&f.actor_token_type) {
+                return Err(OAuthErr::bad("invalid_request", "only access-token subject and actor tokens are supported"));
+            }
+            if f.requested_token_type.as_deref().map_or(false, |t| t != "urn:ietf:params:oauth:token-type:access_token") {
+                return Err(OAuthErr::bad("invalid_request", "only access tokens can be issued"));
+            }
+            let bad_subj = || OAuthErr::bad("invalid_grant", "subject_token is not a valid access token of this realm");
+            let subj_tok = f.subject_token.as_deref().ok_or_else(|| OAuthErr::bad("invalid_request", "subject_token is required"))?;
+            let subj = verified(st, &rl, subj_tok).map_err(|_| bad_subj())?;
+            if subj.act.is_some() {
+                // re-delegation would blur accountability; agents exchange the user's own token
+                return Err(OAuthErr::bad("invalid_grant", "exchanging an already-delegated token is not supported"));
+            }
+            let user = st
+                .store
+                .get_user_by_id(realm, &subj.sub)
+                .map_err(ierr)?
+                .filter(|u| u.enabled)
+                .ok_or_else(|| OAuthErr::bad("invalid_grant", "the subject user no longer exists or is disabled"))?;
+            let now = crypto::now();
+            let remaining = subj.exp - now;
+            if remaining < 1 {
+                return Err(bad_subj());
+            }
+            // the actor is either the authenticated client or the subject of a presented actor token
+            let actor_sub = match f.actor_token.as_deref() {
+                None => client.client_id.clone(),
+                Some(t) => verified(st, &rl, t).map_err(|_| OAuthErr::bad("invalid_grant", "actor_token is not a valid access token of this realm"))?.sub,
+            };
+            if actor_sub == user.id {
+                return Err(OAuthErr::bad("invalid_request", "actor and subject must differ"));
+            }
+            let scope = match f.scope.as_deref() {
+                None => subj.scope.clone(),
+                Some(req) => {
+                    if !req.split_whitespace().all(|x| has_scope(&subj.scope, x)) {
+                        return Err(OAuthErr::bad("invalid_scope", "requested scope exceeds the subject token's scope"));
+                    }
+                    req.to_string()
+                }
+            };
+            // delegation never outlives the grant it derives from
+            let ttl = rl.access_token_ttl_secs.min(remaining);
+            let act = json!({ "sub": actor_sub });
+            rampart_core::audit::log(
+                st.store.as_ref(),
+                Some(realm),
+                &client.client_id,
+                "token.exchange",
+                &format!("actor={} subject={} scope={}", act["sub"], user.username, scope),
+            );
+            let mut resp = issue(st, &rl, &client, Some(&user), &scope, None, subj.iat, false, None, None, Some(act), Some(ttl))?;
+            // RFC 8693 responses carry the access token only: no refresh, and the id token `issue`
+            // builds for openid scope would describe the user without the delegation chain
+            resp.as_object_mut().unwrap().remove("id_token");
+            resp["issued_token_type"] = json!("urn:ietf:params:oauth:token-type:access_token");
+            Ok(resp)
+        }
+        _ => Err(OAuthErr::bad(
+            "unsupported_grant_type",
+            "supported: authorization_code, refresh_token, client_credentials, urn:ietf:params:oauth:grant-type:token-exchange",
+        )),
     }
 }
 
@@ -343,6 +488,14 @@ pub async fn userinfo(State(st): State<Shared>, Path(realm): Path<String>, heade
             if let Some(e) = u.email {
                 v["email"] = json!(e);
             }
+        }
+        let roles = st.store.user_roles(&realm, &u.id).map_err(ierr)?;
+        if !roles.is_empty() {
+            v["realm_access"] = json!({ "roles": roles });
+        }
+        let groups = st.store.user_groups(&realm, &u.id).map_err(ierr)?;
+        if !groups.is_empty() {
+            v["groups"] = json!(groups);
         }
         Ok(v)
     };

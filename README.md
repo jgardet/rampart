@@ -44,6 +44,12 @@ at rest, realms described in YAML with a plan/apply workflow, and a server-rende
 
 **Protocol (OpenID Connect, Keycloak URL layout)**
 - Authorization code flow with **mandatory PKCE (S256)**; refresh token and client-credentials grants.
+- **RFC 8693 token exchange** (delegation only): a confidential client trades a user's access token for a
+  short-lived one acting as that user, itself recorded in the `act` claim - how agents act "on behalf of".
+- Realm **roles** and **groups** on users (and roles on client-credential service accounts), carried in tokens
+  as Keycloak-compatible `realm_access.roles` and `groups` claims, and exposed on userinfo.
+- **CORS on the token endpoint**, per client: browser apps whose origin is in the client's `web_origins` can
+  call it directly. Off by default, exact-match, preflight included.
 - Discovery, JWKS, userinfo, token introspection, RFC 7009 revocation, RP-initiated logout.
 - `prompt=none` / `prompt=login`, SSO session cookie (8 h), silent re-authentication.
 - ES256 signed tokens. **Signing keys rotate** (automatically every 90 days, or on demand): the old key stays in the
@@ -113,18 +119,24 @@ display_name: Demo
 access_token_ttl_secs: 300       # default 300, minimum 30
 refresh_token_ttl_secs: 2592000  # default 30 days, must be >= access
 require_totp: false              # true: password logins need an authenticator/recovery code
+roles: [viewer, editor]          # realm roles, carried as realm_access.roles in tokens
+groups: [staff]                  # groups, carried as the groups claim
 clients:
   - client_id: web
     public: true                 # public clients: no secret, at least one redirect URI
     redirect_uris: ["https://app.example.com/cb"]
+    web_origins: ["https://app.example.com"]   # browser origins allowed to call /token cross-origin
   - client_id: backend
     secret: s3cr3t               # confidential client; omit to keep the stored secret
     redirect_uris: []            # may be empty if it only uses client_credentials
+    roles: []                    # service-account roles for its client_credentials tokens
 users:
   - username: alice
     email: alice@example.com
     password: plaintext          # OR password_hash (argon2 PHC or $kc-pbkdf2$...), not both
     enabled: true
+    roles: [editor]              # must be declared in the realm's roles
+    groups: [staff]              # must be declared in the realm's groups
 identity_providers:              # optional, see "Social login"
   - alias: google
     kind: google                 # google | microsoft | oidc
@@ -413,7 +425,8 @@ conformance suite, behaviour under load, and anything on non-Linux platforms.
 - Throttling can be turned against you: a known username can be locked for 15 minutes, and behind a proxy without `--trust-proxy` one address can exhaust the shared budget (see Deployment notes).
 - Every failed login and failed client authentication is written to the audit log, so an attack grows it until the 180-day purge.
 - `apply` never deletes; there is no realm or client deletion. User deletion exists (console and API).
-- Tokens carry no roles, groups or custom claims.
+- Tokens carry no custom claims (no mapper mechanism); only realm roles and groups are emitted.
+- Token exchange is delegation-only: no pure impersonation, no re-delegation of an already delegated token.
 - No email of any kind (no verification, no password reset), no self-service password change.
 - Signing is ES256 only; some older clients expect RS256.
 - Refresh-token reuse is always treated as theft; a client that races two refreshes will lose its session.

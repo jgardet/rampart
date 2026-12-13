@@ -119,7 +119,7 @@ pub fn from_keycloak(docs: &[Value], realm_override: Option<&str>) -> Result<Imp
                 }
             }
         };
-        clients.push(ClientSpec { client_id: id.to_string(), secret, public, redirect_uris: uris });
+        clients.push(ClientSpec { client_id: id.to_string(), secret, public, redirect_uris: uris, web_origins: vec![], roles: vec![] });
     }
     if builtin > 0 {
         w.push(format!("skipped {builtin} Keycloak built-in client(s) (account, admin-cli, ...)"));
@@ -181,6 +181,8 @@ pub fn from_keycloak(docs: &[Value], realm_override: Option<&str>) -> Result<Imp
                 password: None,
                 password_hash,
                 enabled: b(u, "enabled").unwrap_or(true),
+                roles: vec![],
+                groups: vec![],
             });
         }
     }
@@ -206,6 +208,8 @@ pub fn from_keycloak(docs: &[Value], realm_override: Option<&str>) -> Result<Imp
         access_token_ttl_secs: access,
         refresh_token_ttl_secs: refresh,
         require_totp: false,
+        roles: vec![],
+        groups: vec![],
         clients,
         users,
         identity_providers: vec![],

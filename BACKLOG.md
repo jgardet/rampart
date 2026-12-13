@@ -21,11 +21,11 @@ Planned, not implemented. Items are grouped, roughly in the order they should be
 
 ## Identity and protocol
 
-8. **Roles, groups and token claims/mappers** (`realm_access`, custom claims). Needed by most Keycloak migrations.
+8. ~~**Roles and groups**~~ **done** (realm roles and groups on users, service-account roles on clients, `realm_access.roles` + `groups` claims). Still open: custom claims/mappers, client scopes, role *composites*, and mapping roles/groups in the Keycloak importer.
 9. Passkey conditional UI (autofill) and usernameless login when the library supports it reliably; passkey rename; passkey-only accounts.
 10. Scopes and a consent screen; per-client token lifetimes; client and realm enable/disable flags.
 11. Email: address verification, password reset, invitations (needs SMTP). Self-service password and profile changes.
-12. Device authorization flow, back-channel logout, dynamic client registration, token exchange.
+12. Device authorization flow, back-channel logout, dynamic client registration. ~~Token exchange~~ **done** (RFC 8693 delegation with `act`; no impersonation, no re-delegation).
 13. Optional RS256 signing for legacy clients.
 14. **More providers:** GitHub (plain OAuth 2.0, no id_token, e-mail fetched separately), Apple (`form_post` callback, signed-JWT client secret that must be renewed, name delivered only once and unsigned), Facebook; LDAP/Active Directory federation; SAML.
 15. Social login follow-ups: link and unlink from the account page, `login_hint`/`prompt` pass-through, shared state for multiple instances, optional provider single sign-out, mapping Keycloak `identityProviders` and `federatedIdentities` in the importer (so existing links carry over), per-provider claim-to-attribute mapping.
